@@ -1,0 +1,435 @@
+# RaftKV: Design
+
+Status: **approved, being implemented in milestones.** This document describes the target.
+
+| Milestone | Content | State |
+|---|---|---|
+| 1 | Protocol, single node in memory | done |
+| 2 | Durable log and recovery | open |
+| 3 | Election | open |
+| 4 | Replication | open |
+| 5 | LRU, TTL, exactly-once writes | open |
+| 6 | Failure tests | open |
+| 7 | Docker, CI, benchmark, README | open |
+
+Until milestone 5, a node refuses `ttlSeconds` and `@clientId/seq` with an error instead of ignoring them.
+
+## 1. Purpose
+
+RaftKV is a replicated in-memory key-value store. Three nodes hold the same data. The cluster keeps
+working when one node fails, and an acknowledged write is never lost while a majority of disks survive.
+
+It is a learning and portfolio project, so the order of priorities is:
+
+1. Correct
+2. Easy to read and explain
+3. Fast
+
+**In scope:** text protocol, Raft (election and replication), durable log, linearizable reads and writes,
+LRU and TTL, exactly-once writes, CLI client, Docker Compose, structured logs, metrics.
+
+**Out of scope:** snapshots, membership changes, TLS, authentication.
+
+**Tech:** Java 21, Gradle wrapper, JUnit 5. No runtime dependencies.
+
+## 2. Approaches considered
+
+| Approach | Good | Bad |
+|---|---|---|
+| **A. One event-loop thread owns all state, one log-writer thread only does disk I/O (chosen)** | No data races inside Raft. The same code runs in a deterministic simulation. A slow fsync does not stop heartbeats. | We must track what is already on disk and hold back replies until then. |
+| A0. Like A, but the event loop does the fsync itself | Simplest | A slow fsync blocks heartbeats and causes unnecessary elections. |
+| B. Shared state behind one lock, many threads | Familiar style | Easy to hold the lock during I/O. Thread timing makes failures impossible to replay from a seed. |
+| C. Shared state split over threads for log, replication and apply | Highest throughput | Many interleavings to reason about, too complex for the goal. |
+
+A wins because a failing test can be replayed exactly from its seed. That matters most when debugging Raft.
+
+## 3. Architecture
+
+```
+ CLI / nc                                  other nodes
+    | text lines (TCP)                        ^  | binary frames (TCP)
+    v                                         |  v
++--------------+                      +----------------+
+| ClientServer |                      | PeerTransport  |
+| 1 virtual    |                      | virtual threads|
+| thread/conn  |                      | reader + writer|
++------+-------+                      +--^----------+--+
+       | event + future                  | messages | events
+       v                                 |          v
+   +---------------- bounded queue ------+-------------+
+   |                 EventLoop (1 platform thread)     |
+   |                                                   |
+   |   Replica.handle(events, time):                   |
+   |     1. RaftNode   processes every event           |
+   |     2. hands new records to the log writer        |
+   |     3. KvStateMachine applies entries that are    |
+   |        committed and on the local disk            |
+   |     4. releases messages and client replies       |
+   +--------+----------------------------------^-------+
+            | one batch at a time              | event "batch n is on disk"
+            v                                  |
+   +--------+----------------------------------+-------+
+   |          LogWriter (1 platform thread)            |
+   |          write one frame, fsync, report           |
+   +---------------------------------------------------+
+```
+
+| Package | Responsibility |
+|---|---|
+| `protocol` | Parse and format the client text protocol |
+| `raft` | `RaftNode`, log, messages, `Storage` interface. Knows nothing about keys, sockets or files. |
+| `storage` | `WalStorage`: the log file on disk |
+| `kv` | State machine: cache, TTL, client sessions |
+| `server` | Config, `Node` (wires everything together), `Replica`, event loop, sockets, log output |
+| `client` | Client library with redirect and retry, CLI |
+
+Raft treats a command as opaque bytes. It can be read and tested without knowing anything about the store.
+
+### The one rule for threads
+
+Only the event-loop thread touches Raft state and the state machine. Other threads only put events in the
+queue and wait for a result. **There are no locks around Raft state, and the loop never does network or
+disk I/O.** Outgoing messages go into a bounded queue per peer. If that queue is full, the message is
+dropped, which Raft tolerates.
+
+Only the log-writer thread touches the log file. It receives immutable records, so it shares no mutable
+state with the loop. It is a platform thread because file I/O would pin a virtual thread to its carrier.
+Connections use virtual threads because they mostly wait.
+
+### The one rule for durability
+
+**A promise waits for the fsync. A heartbeat does not.**
+
+The loop gives the writer one batch at a time. While the writer syncs, the loop keeps running, and new
+records collect for the next batch. So one fsync covers many requests (group commit).
+
+| Output | When is it sent? | Why |
+|---|---|---|
+| `AppendEntries` from the leader, with or without entries | immediately | It promises nothing about the leader's own disk. The leader's term is already on disk, because its `RequestVote` had to wait for that. |
+| `RequestVote`, and **every** reply to another node, also rejections | after the fsync of everything they are based on | They promise "I voted" or "I stored this", or they reveal a new term. |
+| `STATUS` replies | after the fsync of everything they are based on | They reveal the term too. |
+| Client replies | after the entry is committed **and** on the leader's own disk | An acknowledged write must survive. |
+
+What makes this safe:
+
+- `durableIndex` is the last entry on the local disk. The leader counts **itself** towards a majority only up
+  to `durableIndex`, not up to the end of its log in memory.
+- A candidate counts its own vote only when that vote is on disk.
+- Entries are applied only up to `min(commitIndex, durableIndex)`.
+- **A new term is revealed only when it is on disk.** Otherwise a node could answer in term 5, crash, wake up in
+  term 4 and vote again in term 5. Every reply is therefore tagged with the batch it is based on and held back
+  until that batch is synced.
+- **A late "batch n is on disk" never counts for replacement entries.** A follower may replace conflicting entries
+  while the writer is still syncing the old ones. Two rules cover this:
+  1. Replacing entries from index *i* on sets `durableIndex = min(durableIndex, i - 1)` at once.
+  2. The writer reports the index **and term** of the last entry in the batch. The report raises `durableIndex` only if
+     the log in memory still has that term at that index. Index and term identify an entry, so a replaced
+     entry never matches. Ignoring a report is safe: the batch with the replacement reports later.
+
+  Example: entries 8 to 10 of term 2 are being synced. A new leader replaces 9 and 10 with entries of term 3. Then
+  "10, term 2 is on disk" arrives. Entry 10 now has term 3, so the report is ignored.
+
+A slow fsync therefore makes writes slower, but the leader keeps sending heartbeats and followers keep
+processing them. Neither causes an election. One limit remains: an election itself needs an fsync for the vote. If the
+disks of a majority are permanently slower than the election timeout, no leader can be elected.
+
+**A failed write or fsync stops the node.** The process logs the error and exits with a non-zero code. No held-back
+reply is released. The fsync is never retried: after a failure, Linux may mark the unsaved data as clean, so a second
+fsync can report success although the data was never stored.
+
+There is no graceful shutdown code. Stopping and crashing take the same recovery path.
+
+## 4. Client protocol
+
+UTF-8 text over TCP. One request per line, one reply line per request, in order. A line ends with LF
+(a CR before it is ignored).
+
+```
+[@clientId/seq] PUT key value [ttlSeconds]
+GET key
+[@clientId/seq] DELETE key
+STATUS
+```
+
+**Tokens** are separated by spaces and are either
+- bare: no spaces, control characters, `"` or `\`, or
+- quoted: `"hello world"`, with the escapes `\"`, `\\`, `\n`, `\r`. Any other escape is an error.
+  Quotes also allow an empty value: `""`.
+
+**Limits**
+
+| Item | Limit |
+|---|---|
+| Key | 1 to 256 bytes (UTF-8) |
+| Value | 0 to 64 KiB (UTF-8) |
+| TTL | 1 to 315,360,000 seconds (10 years) |
+| clientId | 1 to 64 characters from `A-Z a-z 0-9 -` |
+| seq | 1 to 2^63-1 |
+| Line | 132,096 bytes (a fully escaped 64 KiB value plus 1 KiB) |
+| Connections per node | 1,000 |
+
+Values are text. Binary data must be encoded by the client, for example as Base64.
+
+A line without LF at the end of the connection is dropped. It may be cut off, and `PUT a 10` must not be executed
+if the client wanted to send `PUT a 100`.
+
+**Replies**
+
+| Reply | Meaning | Was it executed? |
+|---|---|---|
+| `OK` | PUT done | yes |
+| `VALUE "..."` | GET result, always quoted | yes |
+| `DELETED` | Key existed and was removed | yes |
+| `NOT_FOUND` | GET or DELETE on a missing or expired key | yes |
+| `STATUS key=value ...` | Node information | yes |
+| `REDIRECT 2` | Ask node 2, it is the leader | no |
+| `ERR NO_LEADER ...` | No leader known, try again | no |
+| `ERR OVERLOADED ...` | Too many unapplied entries or connections | no |
+| `ERR BAD_REQUEST ...` | Syntax error | no |
+| `ERR TOO_LARGE ...` | Limit exceeded. An overlong line is skipped up to its end, the connection stays usable. | no |
+| `ERR STALE_SEQUENCE ...` | This client already used a higher seq | not by this request |
+| `ERR UNKNOWN_OUTCOME ...` | Timeout (5 s) or leadership lost | **maybe** |
+
+`UNKNOWN_OUTCOME` is separate on purpose. The entry may still commit later, so claiming failure would be a lie.
+
+**Why redirect to a node id and not an address?** The address of a node differs inside and outside Docker.
+The client has its own list (`1=localhost:7001,2=...`) and looks the id up.
+
+A PUT without TTL removes an existing TTL.
+
+`STATUS` is the only command that does not go through the log. It describes one node and must work
+when there is no leader.
+
+## 5. Raft
+
+### State (Figure 2 of the paper)
+
+- Persistent: `currentTerm`, `votedFor`, `log[]`
+- Volatile: `commitIndex`, `lastApplied`
+- Leader only: `nextIndex[]`, `matchIndex[]`
+
+A log entry is `(index, term, leaderTimestamp, commandBytes)`.
+
+### Time
+
+`RaftNode` never reads a clock. Time and the random generator are passed in. Real nodes use the monotonic
+clock for timeouts, because the wall clock can jump. Simulated nodes use virtual time.
+
+Defaults: election timeout random in 500 to 1000 ms, heartbeat every 100 ms. The paper suggests 150 to
+300 ms. We use more because the vote itself needs an fsync, and laptop disks can be slow.
+
+### Election
+
+- Timeout: increase term, vote for self, persist, send `RequestVote`.
+- A vote is granted if the term is current, we have not voted for someone else in this term, and the
+  candidate's log is at least as up to date as ours (last term first, then last index).
+- Votes are counted in a set of node ids, so a duplicated reply does not count twice.
+- The election timer is reset only when we grant a vote, receive a valid `AppendEntries` from the
+  current leader, or start an election.
+- Any message with a higher term makes the node a follower.
+
+### Replication
+
+- The leader appends the command and sends `AppendEntries` with `prevLogIndex` and `prevLogTerm`.
+- At most one unanswered `AppendEntries` per follower, up to 1 MiB of entries. New entries wait and form the
+  next batch. The heartbeat resends, which repairs lost messages.
+- A follower deletes entries **only on a real conflict** (same index, different term). A delayed old message
+  must not cut off newer entries.
+- A follower sets `commitIndex = min(leaderCommit, last index covered by this message)`, not the end of its
+  own log, which could contain unchecked entries.
+- Messages are asynchronous, so a reply carries `matchIndex` itself. It is `prevLogIndex + number of entries`.
+  `matchIndex` on the leader only grows, so late and duplicated replies are harmless.
+- A rejection returns the rejected `prevLogIndex` and the length of the follower's log. The leader steps back
+  by one, or directly to the end of a shorter log.
+- The leader refuses new commands when 1,024 entries are not applied yet. A leader that is cut off or has a slow
+  disk therefore cannot collect entries without limit.
+
+### Commit rule
+
+The leader sets `commitIndex = N` only if a majority has `matchIndex >= N` **and `log[N].term == currentTerm`**.
+For itself the leader uses `durableIndex`.
+Older entries are committed indirectly with it. Figure 8 of the paper shows how data is lost without this
+rule. We have a test for exactly that scenario.
+
+**No-op entry.** As soon as a node becomes leader, it appends one empty entry in its new term and sends it
+immediately (section 8 of the paper). When this entry is committed, all older entries before it are committed too.
+Without it, they would stay uncommitted until the next client command. The state machine ignores its
+content.
+
+### Reads
+
+A GET is a log entry like a PUT and is answered when it is applied. A cut-off old leader cannot commit it, so
+it cannot return stale data. The price is one replication round and one fsync per read batch. Raft's ReadIndex
+would be faster, but it needs additional rules. It would also break our LRU: GETs change the eviction
+order, so every replica must see them.
+
+## 6. Durability
+
+One append-only file per node holds everything: `raft.log`.
+
+```
+frame   = magic(4) | length(4) | CRC32C(4) | payload
+payload = records of one batch:
+          STATE(term, votedFor)
+          ENTRY(index, term, timestamp, command)
+```
+
+- One batch is one frame with one fsync. The checksum covers the length and the payload.
+- An `ENTRY` with index *i* means "remove everything from *i* on, then append". Raft only deletes entries to
+  replace them, so no separate delete record is needed.
+- One file means one write order and one recovery path. Term, vote and entries cannot get out of step.
+
+**Recovery** reads frames from the start:
+
+- All valid: done.
+- Invalid frame and **no valid frame after it**: torn final write. It was never synced, so it was never
+  acknowledged. Truncate, sync, continue.
+- Invalid frame with a valid frame after it: this is not a torn write but a damaged file. **Refuse to start.**
+  Truncating here would silently delete acknowledged data.
+
+**Before a recovered log counts as durable, the last frame is written again and synced.** If the process was killed between
+write and fsync, or the fsync failed, the frame may be readable from the operating system's cache without being on
+disk. Only the last frame can be affected, because each frame is synced before the next one is written.
+
+Known limit: damage to the *last* frame after it was synced looks the same as a torn write and is truncated.
+
+A file lock prevents two processes from using the same data directory. After creating the file, the directory
+is synced too. Windows does not support that, so there it is skipped.
+
+## 7. State machine
+
+`apply(entry)` depends only on the log, never on the clock, randomness or the iteration order of a hash map.
+Same log, same state.
+
+**Time.** Each entry carries the wall-clock time of the leader that created it. A new leader's clock may be
+behind, so the state machine uses `now = max(previous now, entry timestamp)`. Time never runs backwards, and every
+node calculates the same value.
+
+**TTL.** `expiresAt = now + ttl`. A key is expired if `now >= expiresAt` and is removed when it is next accessed.
+Expired keys that nobody touches use a slot until LRU evicts them.
+
+**LRU.** Maximum number of entries, default 10,000. PUT and a successful GET make a key the most recently used.
+If a new key exceeds the limit, the least recently used one is evicted, whether it is expired or not.
+
+`LruCache` is written by hand with a `HashMap` and a doubly linked list, not with `LinkedHashMap`. The map
+finds a node in O(1), and the list moves or removes a node in O(1) because each node knows both neighbours.
+So `get`, `put` and `remove` are all O(1).
+
+```java
+final class LruCache<K, V> {
+    LruCache(int capacity)
+    V get(K key);              // null if missing, otherwise becomes most recently used
+    void put(K key, V value);  // becomes most recently used, may evict the oldest
+    V remove(K key);           // null if missing
+    int size();
+    List<K> keysByRecency();   // most recent first, O(n), only for comparing replicas in tests
+}
+```
+
+**The limit must be the same on all nodes**, otherwise they evict different keys and diverge. Nodes exchange it
+when they connect and refuse the connection if it differs.
+
+**Exactly-once writes.** For each clientId, the state machine stores the last seq and its reply:
+
+| Incoming seq | Action |
+|---|---|
+| higher than last | execute, store seq and reply |
+| equal | do not execute, return the stored reply |
+| lower | do not execute, `ERR STALE_SEQUENCE` |
+
+**The session table is separate from the LRU cache.** It is its own `HashMap`, does not count towards the
+entry limit, and is never touched by eviction or TTL. A retry returns the original stored reply, even if the key
+was changed, expired or evicted since then.
+
+The table is part of the replicated state, so it survives a leader change. A client must have only one open
+request at a time. GETs are not included because repeating a read is harmless. A write without
+`@clientId/seq` (typed by hand with `nc`) works but has no protection when it is retried.
+
+Sessions are never deleted. Deleting one would allow a very late retry to be applied twice. This costs little here:
+without snapshots the log grows with every request anyway, and there is at most one session per log entry.
+
+## 8. Client
+
+`KvClient` creates a random clientId and counts seq upwards. For one operation it keeps the same seq and
+- follows `REDIRECT`,
+- tries the next node on connection errors, `NO_LEADER`, `OVERLOADED` and `UNKNOWN_OUTCOME`, with
+  increasing random delays,
+- gives up after 10 s and says honestly if the outcome is unknown.
+
+Piped input and output of the CLI are UTF-8. On Windows, Java receives command line *arguments* in the system's
+character set, so characters outside it (such as emoji) must be piped or typed in interactive mode.
+
+## 9. Observability
+
+Logs are one line per event on stdout: `ts=... level=INFO node=1 term=4 event=became_leader`. Role changes,
+elections, recovery and connection problems are logged, but not each request.
+
+`STATUS` returns: id, role, term, leader, last/commit/applied index, number of keys, evictions, expirations,
+elections started, commands handled, fsync count, uptime.
+
+## 10. Test strategy
+
+| Level | What |
+|---|---|
+| Unit | Parser, WAL (cut the last frame at **every** byte position, flip bits), Raft rules, state machine, cache, client |
+| Simulation | Three real `Replica` objects, simulated network, disk and clock, one thread |
+| Process | Three real JVMs, kill the leader during writes, restart it |
+| Docker | Demo script against Compose |
+
+**Simulation.** All events are in a queue ordered by virtual time, and one seeded random generator decides
+everything. Same seed, same run. Faults: loss, delay, duplication, reordering, partitions, slow fsyncs, crashes and
+restarts, including a crash during an fsync. The simulated disk forgets everything not synced.
+A failing test prints its seed and the command to repeat it.
+
+One separate test makes every fsync of the leader, and then of a follower, take several election timeouts. It expects no
+new election and no client reply before the fsync is done.
+
+**Durability rules.** Directed tests, in addition to the random simulation:
+
+| Rule | Test | Milestone |
+|---|---|---|
+| Failed write or fsync stops the node | Disk that fails on write, and on fsync: no reply is released, no second fsync is called, the stop handler runs | 2 |
+| Kill between write and fsync | Recovery writes the last frame again and syncs before it reports entries as durable | 2 |
+| New term is durable before it is revealed | Hold the fsync, send a higher term: no vote reply, rejection or `STATUS` leaves until it completes. Crash instead: no reply was ever sent | 3 |
+| Late report never counts for replacements | Hold the fsync, replace entries, then complete it: `durableIndex` and commit do not move. Also with a shorter replacement | 4 |
+
+**LRU cache.** Written test-first: capacity 1, updating an existing key, deleting head, tail and the only entry,
+eviction order after GET, and a long random run compared with a simple reference model.
+
+Checked after every step:
+1. At most one leader per term
+2. Log matching: same index and term means identical logs up to there
+3. A committed entry never changes, and every new leader has all of them
+4. All nodes have the same state at the same applied index
+
+Checked at the end, after the network heals:
+5. All nodes converge to the same state
+6. Every acknowledged write is in the log and was applied exactly once
+7. Linearizability: if A was answered before B was sent, A is before B in the log, and all results
+   match a simple reference model replaying that order
+
+**Do the tests find bugs?** In milestone 6 we break rules on purpose (commit rule, vote persistence, fsync order,
+truncation) and check that the suite fails for each one. The results go into the README.
+
+**No sleeps for synchronisation.** Process tests poll a condition with a deadline.
+
+**What this does not prove:** killing a process does not lose data that is already in the operating system's
+cache. Fsync *order* is tested in simulation. A real power failure is not tested.
+
+## 11. Limitations
+
+This list also goes into the README.
+
+- **The Raft log grows without bound**, on disk and in memory, because there are no snapshots. Restarts get slower
+  over time, and a full disk stops the node.
+- **Client sessions grow without bound.** Every new clientId stays in memory forever. A production system would
+  need snapshots and a replicated rule for expiring sessions.
+- An election needs an fsync. If a majority of disks is permanently slower than the election timeout, no leader is elected.
+- Fixed set of nodes. A node that lost its disk must not rejoin with its old id, because it may have forgotten a vote.
+- No TLS and no authentication: trusted networks only. A node therefore listens on `127.0.0.1` unless `--host` says otherwise.
+- No PreVote: a node returning from a partition can force one unnecessary election. This is safe but causes a short interruption.
+- No CheckQuorum: a cut-off leader still believes it leads. It cannot commit or answer reads, and its clients
+  time out and try another node.
+- TTL precision depends on the leader's clock. A leader whose clock is far ahead lets keys expire too early.
+- Changing the entry limit requires stopping all nodes first.
+- Raft tolerates crashes, not malicious nodes.
