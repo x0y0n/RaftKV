@@ -8,6 +8,7 @@ import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import raftkv.protocol.Address;
 
 class ConfigTest {
 
@@ -31,6 +32,18 @@ class ConfigTest {
         assertEquals(Path.of("data", "node-3"), parse("--id 3 --client-port 7003").dataDir());
     }
 
+    @Test
+    void withoutOtherNodesItIsAClusterOfOne() {
+        assertEquals(List.of(4), parse("--id 4 --client-port 7001").cluster());
+    }
+
+    @Test
+    void parsesTheOtherNodes() {
+        Config config = parse("--id 2 --client-port 7002 --nodes 1=a:8001,2=b:8002,3=c:8003");
+        assertEquals(List.of(1, 2, 3), config.cluster());
+        assertEquals(new Address("b", 8002), config.nodes().get(2));
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {
         "", "--id 1", "--client-port 7001",
@@ -39,6 +52,7 @@ class ConfigTest {
         "--id 1 --client-port 65536", "--id 1 --client-port -1",
         "--id 1 --client-port 7001 --unknown 5", "id 1 --client-port 7001",
         "--id 1 --id 2 --client-port 7001",
+        "--id 4 --client-port 7001 --nodes 1=a:8001,2=b:8002", "--id 1 --client-port 7001 --nodes x",
     })
     void rejectsInvalidOptions(String args) {
         assertThrows(IllegalArgumentException.class, () -> parse(args));

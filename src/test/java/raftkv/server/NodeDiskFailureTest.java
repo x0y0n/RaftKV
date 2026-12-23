@@ -30,7 +30,7 @@ class NodeDiskFailureTest {
     private void putFails(Consumer<FaultyChannel> fault, long expectedFsyncs) throws Exception {
         Config config = new Config(1, "127.0.0.1", 0, dir);
         try (Node node = new Node(config, disk.openLog(), Duration.ofSeconds(2), stopped::complete);
-                TestClient client = new TestClient(node.clientPort());
+                TestClient client = TestClient.connectToLeader(node.clientPort());
                 TestClient other = new TestClient(node.clientPort())) {
             assertEquals("OK", client.send("PUT a 1"));
             disk.operations.clear();

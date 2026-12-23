@@ -1,0 +1,152 @@
+package raftkv.server;
+
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.SortedMap;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
+import raftkv.protocol.Address;
+import raftkv.raft.Message;
+
+/**
+ * Sends messages to the other nodes and receives theirs. Each node opens one connection to every other node and
+ * only sends on it. Messages may get lost: Raft repeats what is important.
+ */
+public final class PeerTransport implements AutoCloseable {
+
+    public interface Receiver {
+        void receive(Message message) throws InterruptedException;
+    }
+
+    private static final int MAX_CONNECTIONS = 100;
+    private static final int QUEUE_CAPACITY = 1_000;
+    private static final int CONNECT_TIMEOUT_MILLIS = 500;
+
+    private final Map<Integer, Peer> peers = new HashMap<>();
+    private final Receiver receiver;
+    private final Log log;
+    private final TcpServer server;
+
+    /** @param nodes the addresses of all nodes including this one */
+    public PeerTransport(int id, String host, SortedMap<Integer, Address> nodes, Receiver receiver, Log log)
+            throws IOException {
+        this.receiver = receiver;
+        this.log = log;
+        nodes.forEach((peerId, address) -> {
+            if (peerId != id) {
+                peers.put(peerId, new Peer(peerId, address));
+            }
+        });
+        this.server = new TcpServer("peer-acceptor", new InetSocketAddress(host, nodes.get(id).port()),
+                MAX_CONNECTIONS, this::serve, socket -> { }, log);
+        peers.values().forEach(Peer::start);
+    }
+
+    /** Never blocks. The message is dropped if the queue is full. */
+    public void send(int to, Message message) {
+        peers.get(to).queue.offer(message);
+    }
+
+    private void serve(Socket socket) throws IOException, InterruptedException {
+        DataInputStream in = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
+        for (Message message = MessageCodec.read(in); message != null; message = MessageCodec.read(in)) {
+            if (!peers.containsKey(message.from())) {
+                log.info("unknown_peer_rejected", "id", message.from(), "address", socket.getRemoteSocketAddress());
+                return;
+            }
+            receiver.receive(message);
+        }
+    }
+
+    /** The outgoing connection to one node. */
+    private final class Peer {
+        private final int id;
+        private final Address address;
+        private final BlockingQueue<Message> queue = new ArrayBlockingQueue<>(QUEUE_CAPACITY);
+        private Thread thread;
+        private Socket socket; // null while there is no connection
+        private DataOutputStream out;
+        private boolean unreachable;
+
+        Peer(int id, Address address) {
+            this.id = id;
+            this.address = address;
+        }
+
+        void start() {
+            thread = Thread.ofVirtual().name("peer-" + id).start(this::run);
+        }
+
+        private void run() {
+            try {
+                while (true) {
+                    Message message = queue.take();
+                    try {
+                        if (socket == null) {
+                            connect();
+                        }
+                        MessageCodec.write(out, message);
+                        if (queue.isEmpty()) {
+                            out.flush();
+                        }
+                    } catch (IOException e) {
+                        connectionLost(e);
+                    }
+                }
+            } catch (InterruptedException closed) {
+                disconnect();
+            }
+        }
+
+        private void connect() throws IOException {
+            Socket newSocket = new Socket();
+            try {
+                newSocket.connect(new InetSocketAddress(address.host(), address.port()), CONNECT_TIMEOUT_MILLIS);
+                newSocket.setTcpNoDelay(true);
+                out = new DataOutputStream(new BufferedOutputStream(newSocket.getOutputStream()));
+            } catch (IOException e) {
+                newSocket.close();
+                throw e;
+            }
+            socket = newSocket;
+            unreachable = false;
+            log.info("peer_connected", "peer", id);
+        }
+
+        /** The next message tries to connect again. Heartbeats and elections set the pace, so no extra delay is needed. */
+        private void connectionLost(IOException e) {
+            disconnect();
+            queue.clear(); // these messages are outdated
+            if (!unreachable) {
+                unreachable = true;
+                log.info("peer_unreachable", "peer", id, "reason", e.getMessage());
+            }
+        }
+
+        private void disconnect() {
+            if (socket != null) {
+                try {
+                    socket.close();
+                } catch (IOException e) {
+                    log.error("close_failed", e);
+                }
+                socket = null;
+            }
+        }
+    }
+
+    @Override
+    public void close() throws IOException {
+        server.close();
+        for (Peer peer : peers.values()) {
+            peer.thread.interrupt();
+        }
+    }
+}

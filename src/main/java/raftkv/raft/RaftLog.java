@@ -45,6 +45,11 @@ public final class RaftLog {
         return slots.size();
     }
 
+    /** The term of the last entry, 0 if the log is empty. */
+    public long lastTerm() {
+        return slots.isEmpty() ? 0 : slots.getLast().entry().term();
+    }
+
     /** The last entry that is certainly on the local disk. */
     public long durableIndex() {
         return durableIndex;

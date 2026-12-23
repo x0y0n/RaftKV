@@ -2,14 +2,10 @@ package raftkv.server;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
-import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
-import java.util.Set;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import raftkv.protocol.ErrorCode;
 import raftkv.protocol.LineReader;
@@ -18,7 +14,7 @@ import raftkv.protocol.Reply;
 import raftkv.protocol.Request;
 import raftkv.protocol.RequestParser;
 
-/** Accepts client connections. Each connection has its own virtual thread and one open request at a time. */
+/** Speaks the text protocol with clients. Each connection has one open request at a time. */
 public final class ClientServer implements AutoCloseable {
 
     /** Starts a request. The future gets the reply as soon as the request is finished. */
@@ -26,71 +22,29 @@ public final class ClientServer implements AutoCloseable {
         CompletableFuture<Reply> submit(Request request) throws InterruptedException;
     }
 
-    private final ServerSocket serverSocket = new ServerSocket();
-    private final Set<Socket> connections = ConcurrentHashMap.newKeySet();
-    private final Semaphore freePlaces;
     private final Handler handler;
     private final Duration requestTimeout;
-    private final Log log;
+    private final TcpServer server;
 
     public ClientServer(
             InetSocketAddress address, Handler handler, int maxConnections, Duration requestTimeout, Log log)
             throws IOException {
         this.handler = handler;
-        this.freePlaces = new Semaphore(maxConnections);
         this.requestTimeout = requestTimeout;
-        this.log = log;
-        serverSocket.bind(address);
-        // Not a daemon thread: it keeps the process alive.
-        Thread.ofPlatform().name("client-acceptor").start(this::acceptLoop);
+        this.server = new TcpServer("client-acceptor", address, maxConnections, this::serve,
+                socket -> write(socket, new Reply.Error(ErrorCode.OVERLOADED, "too many connections")), log);
     }
 
     public int port() {
-        return serverSocket.getLocalPort();
+        return server.port();
     }
 
-    private void acceptLoop() {
-        while (!serverSocket.isClosed()) {
-            try {
-                Socket socket = serverSocket.accept();
-                if (freePlaces.tryAcquire()) {
-                    connections.add(socket);
-                    Thread.startVirtualThread(() -> serve(socket));
-                } else {
-                    refuse(socket);
-                }
-            } catch (IOException e) {
-                if (!serverSocket.isClosed()) {
-                    log.error("accept_failed", e);
-                }
-            }
-        }
-        // Also covers a connection that was accepted while close() was running.
-        closeConnections();
-    }
-
-    private void refuse(Socket socket) throws IOException {
-        try (socket) {
-            write(socket, new Reply.Error(ErrorCode.OVERLOADED, "too many connections"));
-        }
-    }
-
-    private void serve(Socket socket) {
-        try (socket) {
-            socket.setTcpNoDelay(true);
-            LineReader lines = new LineReader(socket.getInputStream(), RequestParser.MAX_LINE_BYTES);
-            Reply reply = nextReply(lines);
-            while (reply != null) {
-                write(socket, reply);
-                reply = nextReply(lines);
-            }
-        } catch (IOException disconnected) {
-            // Normal: clients may leave at any time.
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        } finally {
-            connections.remove(socket);
-            freePlaces.release();
+    private void serve(Socket socket) throws IOException, InterruptedException {
+        LineReader lines = new LineReader(socket.getInputStream(), RequestParser.MAX_LINE_BYTES);
+        Reply reply = nextReply(lines);
+        while (reply != null) {
+            write(socket, reply);
+            reply = nextReply(lines);
         }
     }
 
@@ -117,17 +71,6 @@ public final class ClientServer implements AutoCloseable {
 
     @Override
     public void close() throws IOException {
-        serverSocket.close();
-        closeConnections();
-    }
-
-    private void closeConnections() {
-        for (Socket socket : connections) {
-            try {
-                socket.close();
-            } catch (IOException e) {
-                log.error("close_failed", e);
-            }
-        }
+        server.close();
     }
 }

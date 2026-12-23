@@ -1,13 +1,11 @@
 package raftkv.server;
 
-import java.time.Duration;
-import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.concurrent.CompletableFuture;
-import java.util.function.LongSupplier;
 import raftkv.kv.KvStateMachine;
 import raftkv.protocol.ErrorCode;
 import raftkv.protocol.ProtocolException;
@@ -16,36 +14,41 @@ import raftkv.protocol.Request;
 import raftkv.protocol.RequestParser;
 import raftkv.raft.LogEntry;
 import raftkv.raft.LogRecord;
-import raftkv.raft.RaftLog;
+import raftkv.raft.Message;
+import raftkv.raft.RaftNode;
+import raftkv.storage.RecoveredLog;
 
 /**
- * The logic of one node without threads, files or sockets, so tests can control every step. Not
- * thread-safe: only the event loop uses it.
+ * The logic of one node without threads, files or sockets: Raft, the data and the clients that wait. The
+ * simulator runs exactly this class. Not thread-safe: only the event loop uses it.
  *
- * <p>A command is appended to the log, written to disk, applied to the data and then answered, in this order.
+ * <p>A command is appended to the log, written to disk, committed, applied to the data and then answered.
  */
 public final class Replica {
 
-    /** Records that are written to disk together. Numbers start at 1 and are never reused. */
-    public record Batch(long number, List<LogRecord> records) {}
+    /** Everything outside of this node. No method may block for long. */
+    public interface Environment extends DurabilityGate.BatchWriter {
+        /** For timeouts: never jumps. */
+        long monotonicMillis();
 
-    /** Starts writing a batch and returns immediately. {@link #batchDurable} reports the end. */
-    public interface BatchWriter {
-        void write(Batch batch) throws InterruptedException;
+        /** For timestamps in log entries: the time of day. */
+        long wallClockMillis();
+
+        /** Sends a message to another node. It may get lost. */
+        void send(int to, Message message);
     }
 
     /** Limits the memory used when the disk is slower than the clients. */
     private static final int MAX_UNAPPLIED_ENTRIES = 1_024;
 
-    /** Real terms start at 1, with the first election. */
-    private static final long TERM_BEFORE_ANY_ELECTION = 0;
-
     private final int id;
-    private final LongSupplier wallClock;
-    private final BatchWriter writer;
-    private final long startNanos = System.nanoTime();
+    private final List<Integer> cluster;
+    private final Environment environment;
+    private final Log eventLog;
+    private final long startMillis;
 
-    private final RaftLog log;
+    private final DurabilityGate gate;
+    private final RaftNode raft;
     private final KvStateMachine store = new KvStateMachine();
     private long lastApplied;
     private long commands;
@@ -53,61 +56,148 @@ public final class Replica {
     /** Clients that wait for the result of the entry with this index. */
     private final Map<Long, CompletableFuture<Reply>> waiting = new HashMap<>();
 
-    private List<LogRecord> unwritten = new ArrayList<>();
-    private long nextBatch = 1;
-    private boolean writing;
+    private String lastLoggedState = "";
 
-    /** @param recovered the entries that were found on disk */
-    public Replica(int id, List<LogEntry> recovered, LongSupplier wallClock, BatchWriter writer) {
+    /**
+     * @param cluster the ids of all nodes including this one
+     * @param recovered what was found on disk
+     * @param random decides the election timeouts
+     */
+    public Replica(int id, List<Integer> cluster, RecoveredLog recovered, Random random, Environment environment,
+            Log eventLog) {
         this.id = id;
-        this.wallClock = wallClock;
-        this.writer = writer;
-        this.log = new RaftLog(recovered);
-        applyDurableEntries();
+        this.cluster = cluster;
+        this.environment = environment;
+        this.eventLog = eventLog;
+        this.startMillis = environment.monotonicMillis();
+        this.gate = new DurabilityGate(environment);
+        this.raft = new RaftNode(id, cluster, recovered.term(), recovered.votedFor(), recovered.entries(),
+                environment::monotonicMillis, random, new RaftOutput());
     }
 
-    /** Handles a request. The future is completed now or by a later call of {@link #batchDurable}. */
-    public void request(Request request, CompletableFuture<Reply> reply) throws InterruptedException {
-        if (request instanceof Request.Status) {
-            reply.complete(status());
-        } else if (needsMilestone5(request)) {
-            reply.complete(new Reply.Error(
-                    ErrorCode.BAD_REQUEST, "ttlSeconds and @clientId/seq are not supported yet"));
-        } else if (log.lastIndex() - lastApplied >= MAX_UNAPPLIED_ENTRIES) {
-            reply.complete(new Reply.Error(ErrorCode.OVERLOADED, "too many commands are waiting for the disk"));
-        } else {
-            LogEntry entry = new LogEntry(
-                    log.lastIndex() + 1, TERM_BEFORE_ANY_ELECTION, wallClock.getAsLong(), request.format());
-            log.append(entry, nextBatch);
-            unwritten.add(new LogRecord.Entry(entry));
-            waiting.put(entry.index(), reply);
-            startWriting();
+    private final class RaftOutput implements RaftNode.Output {
+        @Override
+        public long persist(LogRecord record) {
+            return gate.persist(record);
         }
+
+        @Override
+        public void send(int to, Message message) {
+            environment.send(to, message);
+        }
+
+        @Override
+        public void sendWhenDurable(int to, Message message) {
+            gate.whenDurable(() -> {
+                if (to == id) {
+                    raft.receive(message);
+                } else {
+                    environment.send(to, message);
+                }
+            });
+        }
+    }
+
+    // --- events
+
+    /** Must be called every few milliseconds. */
+    public void tick() throws InterruptedException {
+        raft.tick();
+        finishEvent();
+    }
+
+    public void receive(Message message) throws InterruptedException {
+        raft.receive(message);
+        finishEvent();
     }
 
     /** The batch with this number is on disk. */
     public void batchDurable(long batch) throws InterruptedException {
-        writing = false;
-        log.batchDurable(batch);
-        applyDurableEntries();
-        startWriting();
+        raft.batchDurable(batch);
+        gate.batchDurable(batch);
+        finishEvent();
     }
 
-    /** Only one batch is written at a time. Records that arrive meanwhile share the next batch and its fsync. */
-    private void startWriting() throws InterruptedException {
-        if (!writing && !unwritten.isEmpty()) {
-            writing = true;
-            Batch batch = new Batch(nextBatch, unwritten);
-            nextBatch++;
-            unwritten = new ArrayList<>();
-            writer.write(batch);
+    /** Handles a request. The future is completed now or by a later event. */
+    public void request(Request request, CompletableFuture<Reply> reply) throws InterruptedException {
+        Reply immediate = answerWithoutLog(request);
+        if (immediate != null) {
+            // It may reveal a new term, so it waits for the disk like a message to another node.
+            gate.whenDurable(() -> reply.complete(immediate));
+        } else {
+            waiting.put(raft.append(request.format(), environment.wallClockMillis()), reply);
         }
+        finishEvent();
     }
 
-    private void applyDurableEntries() {
-        while (lastApplied < log.durableIndex()) {
+    private void finishEvent() throws InterruptedException {
+        applyCommittedEntries();
+        gate.startWriting();
+        logStateChange();
+    }
+
+    // --- requests
+
+    /** Returns null if the request must go through the log. */
+    private Reply answerWithoutLog(Request request) {
+        if (request instanceof Request.Status) {
+            return status();
+        }
+        if (needsMilestone5(request)) {
+            return new Reply.Error(ErrorCode.BAD_REQUEST, "ttlSeconds and @clientId/seq are not supported yet");
+        }
+        if (raft.role() != RaftNode.Role.LEADER) {
+            return raft.leaderId() == RaftNode.NO_LEADER
+                    ? new Reply.Error(ErrorCode.NO_LEADER, "no leader is known, try again")
+                    : new Reply.Redirect(raft.leaderId());
+        }
+        if (cluster.size() > 1) {
+            // shortcut: refuse instead of losing data, until milestone 4 adds replication
+            return new Reply.Error(ErrorCode.BAD_REQUEST, "a cluster of several nodes cannot store data yet");
+        }
+        if (raft.log().lastIndex() - lastApplied >= MAX_UNAPPLIED_ENTRIES) {
+            return new Reply.Error(ErrorCode.OVERLOADED, "too many commands are waiting");
+        }
+        return null;
+    }
+
+    /** Ignoring these options silently would break a promise to the client. */
+    private static boolean needsMilestone5(Request request) {
+        return switch (request) {
+            case Request.Put put -> put.id() != null || put.ttlSeconds() != Request.NO_TTL;
+            case Request.Delete delete -> delete.id() != null;
+            default -> false;
+        };
+    }
+
+    private Reply status() {
+        Map<String, Object> fields = new LinkedHashMap<>();
+        fields.put("id", id);
+        fields.put("role", raft.role());
+        fields.put("term", raft.term());
+        fields.put("leader", leaderName());
+        fields.put("keys", store.size());
+        fields.put("commands", commands);
+        fields.put("last_index", raft.log().lastIndex());
+        fields.put("commit_index", raft.commitIndex());
+        fields.put("applied_index", lastApplied);
+        fields.put("elections", raft.electionsStarted());
+        fields.put("fsyncs", gate.durableBatches());
+        fields.put("uptime_seconds", (environment.monotonicMillis() - startMillis) / 1_000);
+        return new Reply.Status(fields);
+    }
+
+    // --- committed entries
+
+    private void applyCommittedEntries() {
+        // An entry may be committed by other nodes before it is on this disk. Then it has to wait.
+        while (lastApplied < Math.min(raft.commitIndex(), raft.log().durableIndex())) {
             lastApplied++;
-            Reply reply = store.apply(parse(log.get(lastApplied)));
+            LogEntry entry = raft.log().get(lastApplied);
+            if (entry.command().equals(RaftNode.NO_OP)) {
+                continue;
+            }
+            Reply reply = store.apply(parse(entry));
             CompletableFuture<Reply> client = waiting.remove(lastApplied);
             if (client != null) {
                 commands++;
@@ -124,23 +214,21 @@ public final class Replica {
         }
     }
 
-    /** Ignoring these options silently would break a promise to the client. */
-    private static boolean needsMilestone5(Request request) {
-        return switch (request) {
-            case Request.Put put -> put.id() != null || put.ttlSeconds() != Request.NO_TTL;
-            case Request.Delete delete -> delete.id() != null;
-            default -> false;
-        };
+    // --- information
+
+    private void logStateChange() {
+        String state = raft.role() + " " + raft.term() + " " + raft.leaderId();
+        if (!state.equals(lastLoggedState)) {
+            lastLoggedState = state;
+            eventLog.info("role", "role", raft.role(), "term", raft.term(), "leader", leaderName());
+        }
     }
 
-    private Reply status() {
-        Map<String, Object> fields = new LinkedHashMap<>();
-        fields.put("id", id);
-        fields.put("keys", store.size());
-        fields.put("commands", commands);
-        fields.put("applied_index", lastApplied);
-        fields.put("fsyncs", nextBatch - (writing ? 2 : 1));
-        fields.put("uptime_seconds", Duration.ofNanos(System.nanoTime() - startNanos).toSeconds());
-        return new Reply.Status(fields);
+    private String leaderName() {
+        return raft.leaderId() == RaftNode.NO_LEADER ? "none" : String.valueOf(raft.leaderId());
+    }
+
+    public RaftNode raft() {
+        return raft;
     }
 }

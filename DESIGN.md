@@ -6,7 +6,7 @@ Status: **approved, being implemented in milestones.** This document describes t
 |---|---|---|
 | 1 | Protocol, single node in memory | done |
 | 2 | Durable log and recovery | done |
-| 3 | Election | open |
+| 3 | Election | done |
 | 4 | Replication | open |
 | 5 | LRU, TTL, exactly-once writes | open |
 | 6 | Failure tests | open |
@@ -14,7 +14,8 @@ Status: **approved, being implemented in milestones.** This document describes t
 
 GitHub Actions runs `./gradlew clean build` on Ubuntu and Windows for every push to `main`.
 
-Until milestone 5, a node refuses `ttlSeconds` and `@clientId/seq` with an error instead of ignoring them.
+Until milestone 4, a cluster of several nodes elects a leader but refuses GET, PUT and DELETE, because it cannot replicate
+them yet. A single node stores data. Until milestone 5, a node refuses `ttlSeconds` and `@clientId/seq` with an error instead of ignoring them.
 
 ## 1. Purpose
 
@@ -109,7 +110,7 @@ records collect for the next batch. So one fsync covers many requests (group com
 |---|---|---|
 | `AppendEntries` from the leader, with or without entries | immediately | It promises nothing about the leader's own disk. The leader's term is already on disk, because its `RequestVote` had to wait for that. |
 | `RequestVote`, and **every** reply to another node, also rejections | after the fsync of everything they are based on | They promise "I voted" or "I stored this", or they reveal a new term. |
-| `STATUS` replies | after the fsync of everything they are based on | They reveal the term too. |
+| Client replies that do not come from the log: `STATUS`, `REDIRECT`, `ERR ...` | after the fsync of everything they are based on | They can reveal a new term or its leader. The content is fixed when the request arrives. |
 | Client replies | after the entry is committed **and** on the leader's own disk | An acknowledged write must survive. |
 
 What makes this safe:
@@ -240,10 +241,18 @@ Defaults: election timeout random in 500 to 1000 ms, heartbeat every 100 ms. The
 - Timeout: increase term, vote for self, persist, send `RequestVote`.
 - A vote is granted if the term is current, we have not voted for someone else in this term, and the
   candidate's log is at least as up to date as ours (last term first, then last index).
+- The candidate sends its own vote to itself, like a reply that waits for the fsync. So there is only one rule for all votes.
+- A cluster of one node starts its election immediately, because there is no leader to wait for.
 - Votes are counted in a set of node ids, so a duplicated reply does not count twice.
 - The election timer is reset only when we grant a vote, receive a valid `AppendEntries` from the
   current leader, or start an election.
 - Any message with a higher term makes the node a follower.
+
+### Connections between nodes
+
+Each node opens one TCP connection to every other node and only sends on it. Replies are separate messages on the other
+connection, so nobody waits for an answer. If a connection fails, queued messages are dropped and the next message
+tries to connect again. Messages from ids that are not in `--nodes` are rejected.
 
 ### Replication
 
@@ -394,14 +403,28 @@ elections started, commands handled, fsync count, uptime.
 | Level | What |
 |---|---|
 | Unit | Parser, WAL (cut the last frame at **every** byte position, flip bits), Raft rules, state machine, cache, client |
-| Simulation | Three real `Replica` objects, simulated network, disk and clock, one thread |
+| Simulation | Real `Replica` and `LogFile` code on a simulated network, disk and clock, in one thread |
 | Process | Three real JVMs, kill the leader during writes, restart it |
 | Docker | Demo script against Compose |
 
 **Simulation.** All events are in a queue ordered by virtual time, and one seeded random generator decides
 everything. Same seed, same run. Faults: loss, delay, duplication, reordering, partitions, slow fsyncs, crashes and
-restarts, including a crash during an fsync. The simulated disk forgets everything not synced.
-A failing test prints its seed and the command to repeat it.
+restarts, including a crash during an fsync. A failing test prints its seed and the command to repeat it, for example `./gradlew test -Pseed=17 --tests
+'RandomElectionTest'`. `-Pseeds=2000` runs more seeds than the usual 100.
+
+A test compares complete traces to prove that the same seed gives the same run, also in a second Java process. That matters
+because some Java collections (`Set.of`) change their order with every start.
+
+**The simulated disk** replaces only the file. The real `LogFile` writes to it and recovers from it. There are two crashes:
+
+| Crash | What happens to writes without fsync |
+|---|---|
+| Power loss | Each one survives completely, partly, with zeros at the end, or not at all |
+| Process kill | They stay readable, because the cache of the operating system survives, but they are still not safe |
+
+**Do the crash tests notice a missing fsync?** `LyingDiskTest` uses a disk that reports "durable" too early, so nodes
+acknowledge before the fsync. It passes only if the checks find lost acknowledged writes, double votes and terms that were
+revealed too early. Another test checks that the random runs really contain lost and partly lost writes.
 
 One separate test makes every fsync of the leader, and then of a follower, take several election timeouts. It expects no
 new election and no client reply before the fsync is done.
@@ -436,8 +459,15 @@ truncation) and check that the suite fails for each one. The results go into the
 
 **No sleeps for synchronisation.** Process tests poll a condition with a deadline.
 
-**What this does not prove:** killing a process does not lose data that is already in the operating system's
-cache. Fsync *order* is tested in simulation. A real power failure is not tested.
+**What each durability test proves**
+
+| Test | Proves | Does not prove |
+|---|---|---|
+| `ProcessTest`: kill a real process during writes | A reply is sent only after the data was handed to the operating system. A restart reads it back. | That fsync is called or works. The cache of the operating system survives the kill, so this test would also pass without fsync. |
+| `LogFileTest` with `FaultyChannel` | `append` calls fsync after the write and before it returns | That replies wait for `append` |
+| `ReplicaTest`, `NodeDiskFailureTest` | Replies, votes and new terms wait for the report of the log writer. After a failed fsync there is no reply and no retry. | What a crash leaves on the disk |
+| `AcknowledgedWriteTest`, `RandomElectionTest` with `SimDisk` | If fsync keeps its promise, no acknowledged write and no vote is lost in a power failure, also with torn writes | That a real disk keeps this promise |
+| None | | That the operating system and the disk really store data on fsync. This would need real power failures and is **not tested**. |
 
 ## 11. Limitations
 
@@ -451,6 +481,7 @@ This list also goes into the README.
 - Fixed set of nodes. A node that lost its disk must not rejoin with its old id, because it may have forgotten a vote.
 - No TLS and no authentication: trusted networks only. A node therefore listens on `127.0.0.1` unless `--host` says otherwise.
 - No PreVote: a node returning from a partition can force one unnecessary election. This is safe but causes a short interruption.
+- If a network connection breaks without an error, TCP may need a long time to notice. Until then, messages to that node are lost.
 - No CheckQuorum: a cut-off leader still believes it leads. It cannot commit or answer reads, and its clients
   time out and try another node.
 - TTL precision depends on the leader's clock. A leader whose clock is far ahead lets keys expire too early.

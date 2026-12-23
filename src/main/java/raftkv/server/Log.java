@@ -14,7 +14,7 @@ public final class Log {
         this(nodeId, System.out);
     }
 
-    Log(int nodeId, PrintStream out) {
+    public Log(int nodeId, PrintStream out) {
         this.nodeId = nodeId;
         this.out = out;
     }

@@ -29,7 +29,7 @@ class NodeTest {
     @BeforeEach
     void start() throws Exception {
         node = new Node(new Config(1, "127.0.0.1", 0, dir));
-        client = new TestClient(node.clientPort());
+        client = TestClient.connectToLeader(node.clientPort());
     }
 
     @AfterEach
@@ -60,7 +60,8 @@ class NodeTest {
         client.send("PUT a 1");
         client.send("GET a");
         String status = client.send("STATUS");
-        assertTrue(status.matches("STATUS id=1 keys=1 commands=2 applied_index=2 fsyncs=2 uptime_seconds=\\d+"), status);
+        assertTrue(status.matches("STATUS id=1 role=LEADER term=1 leader=1 keys=1 commands=2 last_index=3 commit_index=3"
+                + " applied_index=3 elections=1 fsyncs=4 uptime_seconds=\\d+"), status);
     }
 
     @Test

@@ -33,6 +33,12 @@ tasks.named('test') {
     useJUnitPlatform()
     // A hanging test must fail the build instead of blocking it forever.
     systemProperty 'junit.jupiter.execution.timeout.default', '60 s'
+    // -Pseed=17 repeats one simulated run, -Pseeds=1000 runs more of them.
+    ['seed', 'seeds'].each { name ->
+        if (project.hasProperty(name)) {
+            systemProperty "raftkv.$name", project.property(name)
+        }
+    }
     testLogging {
         events 'failed', 'skipped'
         exceptionFormat = 'full'

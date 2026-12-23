@@ -19,6 +19,18 @@ public final class TestClient implements AutoCloseable {
         replies = new LineReader(socket.getInputStream(), RequestParser.MAX_LINE_BYTES);
     }
 
+    /** Waits until the node behind this port is the leader. */
+    public static TestClient connectToLeader(int port) throws Exception {
+        TestClient client = new TestClient(port);
+        long deadline = System.nanoTime() + 30_000_000_000L;
+        for (String status = ""; !status.contains(" role=LEADER "); status = client.send("STATUS")) {
+            if (System.nanoTime() > deadline) {
+                throw new AssertionError("the node did not become leader");
+            }
+        }
+        return client;
+    }
+
     public void write(String text) throws IOException {
         socket.getOutputStream().write(text.getBytes(StandardCharsets.UTF_8));
     }

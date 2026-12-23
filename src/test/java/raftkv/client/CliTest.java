@@ -19,6 +19,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import raftkv.server.Config;
 import raftkv.server.Node;
+import raftkv.server.TestClient;
 
 class CliTest {
 
@@ -31,6 +32,7 @@ class CliTest {
     @BeforeEach
     void start() throws Exception {
         node = new Node(new Config(1, "127.0.0.1", 0, dir));
+        TestClient.connectToLeader(node.clientPort()).close();
     }
 
     @AfterEach

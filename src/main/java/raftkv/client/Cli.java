@@ -7,6 +7,7 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.stream.Collectors;
+import raftkv.protocol.Address;
 import raftkv.protocol.LineReader;
 import raftkv.protocol.ProtocolException;
 import raftkv.protocol.RequestParser;
@@ -21,12 +22,14 @@ public final class Cli {
 
     /** Returns the exit code: 0 for success, 1 for an error, 2 for wrong arguments. */
     public static int run(List<String> args, BufferedReader input, PrintStream out) {
-        String[] address = args.isEmpty() ? new String[0] : args.get(0).split(":");
-        if (address.length != 2 || !address[1].matches("[0-9]{1,5}") || Integer.parseInt(address[1]) > 65_535) {
+        Address address;
+        try {
+            address = Address.parse(args.isEmpty() ? "" : args.get(0));
+        } catch (IllegalArgumentException e) {
             out.println("usage: " + USAGE);
             return 2;
         }
-        try (Socket socket = new Socket(address[0], Integer.parseInt(address[1]))) {
+        try (Socket socket = new Socket(address.host(), address.port())) {
             LineReader replies = new LineReader(socket.getInputStream(), RequestParser.MAX_LINE_BYTES);
             if (args.size() > 1) {
                 // The shell has already removed the quotes, so add them again where needed.

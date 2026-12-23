@@ -3,6 +3,7 @@ package raftkv;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -68,11 +69,17 @@ class ProcessTest {
         throw new AssertionError("server ended before it was ready:\n" + seen);
     }
 
+    /**
+     * Shows that a reply is sent only after the data has left the process, and that a restart reads it back. It does
+     * NOT show that fsync works: the cache of the operating system survives the kill. That is tested with the
+     * simulated disk in {@code raftkv.sim.AcknowledgedWriteTest}.
+     */
     @Test
     void everyAcknowledgedWriteSurvivesAKillDuringWrites() throws Exception {
         int clients = 4;
         Process server = startServer();
         int port = waitForPort(server);
+        TestClient.connectToLeader(port).close();
         Map<String, String> acknowledged = new ConcurrentHashMap<>();
         CountDownLatch enoughWrites = new CountDownLatch(100);
         List<Thread> writers = new ArrayList<>();
@@ -95,7 +102,7 @@ class ProcessTest {
             writer.join();
         }
 
-        try (TestClient client = new TestClient(waitForPort(startServer()))) {
+        try (TestClient client = TestClient.connectToLeader(waitForPort(startServer()))) {
             for (Map.Entry<String, String> write : acknowledged.entrySet()) {
                 assertEquals(write.getValue(), client.send("GET " + write.getKey()), write.getKey());
             }
@@ -105,7 +112,12 @@ class ProcessTest {
     @Test
     void aFailedFsyncEndsTheProcessWithAnErrorCode() throws Exception {
         Process server = start("raftkv.FailingDiskMain", dir.toString());
-        try (TestClient client = new TestClient(waitForPort(server))) {
+        int port = waitForPort(server);
+        BufferedReader output = server.inputReader(StandardCharsets.UTF_8);
+        for (String line = output.readLine(); !"fsync fails from now on".equals(line); line = output.readLine()) {
+            assertNotNull(line);
+        }
+        try (TestClient client = new TestClient(port)) {
             assertNull(replyOrNull(client, "PUT a 1"));
         }
         assertTrue(server.waitFor(30, TimeUnit.SECONDS));
@@ -127,7 +139,7 @@ class ProcessTest {
     @Test
     void aDamagedLogRefusesToStart() throws Exception {
         Process server = startServer();
-        try (TestClient client = new TestClient(waitForPort(server))) {
+        try (TestClient client = TestClient.connectToLeader(waitForPort(server))) {
             client.send("PUT a 1");
             client.send("PUT a 2");
         }
