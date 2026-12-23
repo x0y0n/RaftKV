@@ -459,10 +459,17 @@ elections), duplication, reordering, partitions, power failures and process kill
 Every run must acknowledge at least 50 commands and have at least 2 leaders, otherwise it fails as too harmless. A
 second test checks that all kinds of faults really occur, including replaced log entries.
 
-**What the random tests do not find.** We broke two rules on purpose, and the random runs still passed: the current-term commit
-rule (2,000 seeds) and ignoring replies of older terms (100 seeds). Both bugs need a rare exact order of events. Only directed
-tests find them: `ReplicationTest.figure8` and `RaftNodeTest.repliesFromOlderTermsAreIgnored`. So many green random runs do not
-replace directed tests.
+**What the random tests do not find.** We broke each rule on purpose. In four cases the random runs still passed, and only a
+directed test failed:
+
+| Broken rule | Random seeds that passed | Found by |
+|---|---|---|
+| Only entries of the current term are committed by counting copies | 2,000 | `ReplicationTest.figure8` |
+| Replies of older terms are ignored | 100 | `RaftNodeTest.repliesFromOlderTermsAreIgnored` |
+| A follower confirms only what the request covered | 100 | `RaftNodeTest.uncheckedEntriesAreNeitherConfirmedNorCommitted` |
+| A follower commits only what the request covered | 100 | the same test |
+
+These bugs need a rare exact order of events. So many green random runs do not replace directed tests.
 
 Checked after every step:
 1. At most one leader per term
