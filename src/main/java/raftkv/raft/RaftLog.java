@@ -30,6 +30,12 @@ public final class RaftLog {
         slots.add(new Slot(entry, batch));
     }
 
+    /** Removes this entry and all after it. The next {@link #append} replaces them on disk as well. */
+    public void truncateFrom(long index) {
+        slots.subList(Math.toIntExact(index - 1), slots.size()).clear();
+        durableIndex = Math.min(durableIndex, index - 1);
+    }
+
     /** Batch {@code batch} is on disk, so all entries up to this batch are durable. */
     public void batchDurable(long batch) {
         while (durableIndex < lastIndex() && slot(durableIndex + 1).batch() <= batch) {
@@ -39,6 +45,21 @@ public final class RaftLog {
 
     public LogEntry get(long index) {
         return slot(index).entry();
+    }
+
+    /** Copies entries from this index on, up to both limits, but at least one if there is one. */
+    public List<LogEntry> slice(long from, int maxEntries, int maxCharacters) {
+        List<LogEntry> entries = new ArrayList<>();
+        long characters = 0;
+        for (long index = from; index <= lastIndex() && entries.size() < maxEntries; index++) {
+            LogEntry entry = get(index);
+            characters += entry.command().length();
+            if (characters > maxCharacters && !entries.isEmpty()) {
+                break;
+            }
+            entries.add(entry);
+        }
+        return entries;
     }
 
     public long lastIndex() {

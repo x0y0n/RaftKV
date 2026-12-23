@@ -151,7 +151,7 @@ class ElectionTest {
     }
 
     /** The first timeout is 500 ms plus the given time, all later ones are random. */
-    private static Random fixedFirstTimeout(int extraMillis, long seed) {
+    static Random fixedFirstTimeout(int extraMillis, long seed) {
         return new Random(seed) {
             private static final long serialVersionUID = 1L;
             private boolean first = true;

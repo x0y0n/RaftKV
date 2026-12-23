@@ -38,6 +38,10 @@ class PeerTransportTest {
         }
     }
 
+    private static Message heartbeat(long term, int from) {
+        return new Message.AppendEntries(term, from, 0, 0, List.of(), 0);
+    }
+
     /** Messages may be lost by design, so the sender repeats them like Raft does. */
     private Message sendUntilReceived(PeerTransport sender, Message message) throws Exception {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
@@ -56,10 +60,10 @@ class PeerTransportTest {
         PeerTransport one = transport(1, message -> {});
         transport(2, receivedByTwo::add);
         for (int term = 1; term <= 100; term++) {
-            one.send(2, new Message.AppendEntries(term, 1));
+            one.send(2, heartbeat(term, 1));
         }
         for (int term = 1; term <= 100; term++) {
-            assertEquals(new Message.AppendEntries(term, 1), receivedByTwo.poll(30, TimeUnit.SECONDS));
+            assertEquals(heartbeat(term, 1), receivedByTwo.poll(30, TimeUnit.SECONDS));
         }
     }
 
@@ -67,11 +71,11 @@ class PeerTransportTest {
     void sendingToADeadNodeDoesNotBlockAndItIsReachedAfterItsRestart() throws Exception {
         PeerTransport one = transport(1, message -> {});
         for (int i = 0; i < 100_000; i++) {
-            one.send(2, new Message.AppendEntries(1, 1)); // would block forever if send waited
+            one.send(2, heartbeat(1, 1)); // would block forever if send waited
         }
         for (int life = 1; life <= 2; life++) {
             PeerTransport two = transport(2, receivedByTwo::add);
-            assertNotNull(sendUntilReceived(one, new Message.AppendEntries(life, 1)), "life " + life);
+            assertNotNull(sendUntilReceived(one, heartbeat(life, 1)), "life " + life);
             two.close();
             receivedByTwo.clear();
         }
@@ -82,7 +86,7 @@ class PeerTransportTest {
         transport(2, receivedByTwo::add);
         try (Socket stranger = new Socket("127.0.0.1", nodes.get(2).port())) {
             stranger.setSoTimeout(30_000);
-            MessageCodec.write(new DataOutputStream(stranger.getOutputStream()), new Message.AppendEntries(9, 7));
+            MessageCodec.write(new DataOutputStream(stranger.getOutputStream()), heartbeat(9, 7));
             assertTrue(stranger.getInputStream().read() < 0, "the connection must be closed");
             assertNull(receivedByTwo.poll());
         }

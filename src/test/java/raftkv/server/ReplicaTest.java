@@ -69,6 +69,10 @@ class ReplicaTest {
         written.clear();
     }
 
+    private static Message heartbeat(long term, int from) {
+        return new Message.AppendEntries(term, from, 0, 0, List.of(), 0);
+    }
+
     private boolean isLeader() {
         return replica.raft().role() == RaftNode.Role.LEADER;
     }
@@ -182,14 +186,14 @@ class ReplicaTest {
     void aNodeWithoutLeaderSaysSoAndAFollowerRedirects() throws Exception {
         create(List.of(1, 2, 3));
         assertTrue(answer("PUT a 1").startsWith("ERR NO_LEADER "));
-        replica.receive(new Message.AppendEntries(1, 3));
+        replica.receive(heartbeat(1, 3));
         replica.batchDurable(1);
         assertEquals("REDIRECT 3", answer("PUT a 1"));
         assertTrue(answer("STATUS").startsWith("STATUS id=1 role=FOLLOWER term=1 leader=3 "));
     }
 
-    @Test
-    void aLeaderDoesNotConfirmWritesItCannotReplicateYet() throws Exception {
+    /** Batch 1 is the vote for itself, batch 2 the empty entry. Node 2 confirms it, so entry 1 is committed. */
+    private void createLeaderOfThree() throws Exception {
         create(List.of(1, 2, 3));
         now += 1_000;
         replica.tick();
@@ -197,8 +201,81 @@ class ReplicaTest {
         replica.receive(new Message.VoteReply(1, 2, true));
         assertTrue(isLeader());
         replica.batchDurable(2);
-        assertTrue(answer("PUT a 1").startsWith("ERR BAD_REQUEST "));
-        assertTrue(answer("STATUS").contains(" commit_index=0 "), "its own disk is not a majority");
+        replica.receive(new Message.AppendAccepted(1, 2, 1));
+        written.clear();
+        sent.clear();
+    }
+
+    @Test
+    void aWriteIsConfirmedOnlyWithAMajorityAndTheOwnDisk() throws Exception {
+        createLeaderOfThree();
+        CompletableFuture<Reply> put = send("PUT a 1");
+        replica.batchDurable(3);
+        assertFalse(put.isDone(), "only on one of three disks");
+        replica.receive(new Message.AppendAccepted(1, 2, 2));
+        assertEquals(new Reply.Ok(), put.getNow(null));
+
+        CompletableFuture<Reply> second = send("PUT a 2");
+        replica.receive(new Message.AppendAccepted(1, 2, 3));
+        replica.receive(new Message.AppendAccepted(1, 3, 3));
+        assertFalse(second.isDone(), "committed by the others, but not on the own disk yet");
+        replica.batchDurable(4);
+        assertEquals(new Reply.Ok(), second.getNow(null));
+    }
+
+    @Test
+    void aReadIsNotAnsweredWithoutAMajority() throws Exception {
+        createLeaderOfThree();
+        CompletableFuture<Reply> get = send("GET a");
+        replica.batchDurable(3);
+        assertFalse(get.isDone(), "another leader may already have newer data");
+        replica.receive(new Message.AppendAccepted(1, 3, 2));
+        assertEquals(new Reply.NotFound(), get.getNow(null));
+    }
+
+    @Test
+    void waitingClientsLearnThatTheOutcomeIsUnknownWhenLeadershipIsLost() throws Exception {
+        createLeaderOfThree();
+        CompletableFuture<Reply> put = send("PUT a 1");
+        replica.receive(heartbeat(2, 3));
+        replica.batchDurable(3);
+        replica.batchDurable(4);
+        assertTrue(put.getNow(null).format().startsWith("ERR UNKNOWN_OUTCOME "));
+    }
+
+    @Test
+    void aFollowerAppliesWhatTheLeaderCommitted() throws Exception {
+        create(List.of(1, 2, 3));
+        LogEntry put = new LogEntry(1, 1, 5, "PUT a 1");
+        replica.receive(new Message.AppendEntries(1, 2, 0, 0, List.of(put), 1));
+        assertEquals(0, replica.lastApplied(), "committed, but not on the own disk yet");
+        replica.batchDurable(1);
+        assertEquals(1, replica.lastApplied());
+        assertEquals(java.util.Map.of("a", "1"), replica.store().contents());
+    }
+
+    /**
+     * Entry 1 of term 2 is being written. Term 3 replaces it, then the leader of term 4 brings back the entry of
+     * term 2. The report of the first write may release only the answer to the first message.
+     */
+    @Test
+    void aLateReportDoesNotConfirmTheSameEntryWrittenAgain() throws Exception {
+        create(List.of(1, 2, 3));
+        LogEntry old = new LogEntry(1, 2, 0, "PUT a 2");
+        LogEntry other = new LogEntry(1, 3, 0, "PUT a 3");
+        replica.receive(new Message.AppendEntries(2, 2, 0, 0, List.of(old), 0));
+        replica.receive(new Message.AppendEntries(3, 3, 0, 0, List.of(other), 0));
+        replica.receive(new Message.AppendEntries(4, 2, 0, 0, List.of(old), 1));
+
+        replica.batchDurable(1);
+        assertEquals(List.of("2 " + new Message.AppendAccepted(2, 1, 1)), sent);
+        assertEquals(0, replica.raft().log().durableIndex());
+        assertEquals(0, replica.lastApplied());
+
+        replica.batchDurable(2);
+        assertEquals("2 " + new Message.AppendAccepted(4, 1, 1), sent.getLast());
+        assertEquals(1, replica.raft().log().durableIndex());
+        assertEquals(1, replica.lastApplied());
     }
 
     @Test
@@ -222,11 +299,11 @@ class ReplicaTest {
     @Test
     void anAnswerToAnOldLeaderWaitsUntilTheNewTermIsOnDisk() throws Exception {
         create(List.of(1, 2, 3));
-        replica.receive(new Message.AppendEntries(5, 2));
-        replica.receive(new Message.AppendEntries(4, 3));
+        replica.receive(heartbeat(5, 2));
+        replica.receive(heartbeat(4, 3));
         assertEquals(List.of(), sent);
         replica.batchDurable(1);
-        assertEquals(List.of("2 " + new Message.AppendReply(5, 1), "3 " + new Message.AppendReply(5, 1)), sent);
+        assertEquals(List.of("2 " + new Message.AppendAccepted(5, 1, 0), "3 " + new Message.AppendRejected(5, 1, 0, 0)), sent);
     }
 
     @Test
@@ -256,6 +333,8 @@ class ReplicaTest {
         sent.clear();
         now += 100;
         replica.tick(); // the empty entry of the new leader is still being written
-        assertEquals(List.of("2 " + new Message.AppendEntries(1, 1), "3 " + new Message.AppendEntries(1, 1)), sent);
+        Message expected = new Message.AppendEntries(
+                1, 1, 0, 0, List.of(new LogEntry(1, 1, 0, RaftNode.NO_OP)), 0);
+        assertEquals(List.of("2 " + expected, "3 " + expected), sent);
     }
 }

@@ -12,6 +12,7 @@ import java.io.IOException;
 import java.util.Arrays;
 import java.util.List;
 import org.junit.jupiter.api.Test;
+import raftkv.raft.LogEntry;
 import raftkv.raft.Message;
 
 class MessageCodecTest {
@@ -20,8 +21,11 @@ class MessageCodecTest {
             new Message.RequestVote(1L << 40, 2, 3, 4),
             new Message.VoteReply(5, 6, true),
             new Message.VoteReply(5, 6, false),
-            new Message.AppendEntries(7, 8),
-            new Message.AppendReply(9, 10));
+            new Message.AppendEntries(7, 8, 0, 0, List.of(), 0),
+            new Message.AppendEntries(7, 8, 9, 6, List.of(
+                    new LogEntry(10, 6, 1_700_000_000_000L, "PUT a \"Grüße 😀\""), new LogEntry(11, 7, 0, "")), 5),
+            new Message.AppendAccepted(9, 10, 11),
+            new Message.AppendRejected(9, 10, 11, 12));
 
     private static byte[] encode(List<Message> messages) throws IOException {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
@@ -59,5 +63,19 @@ class MessageCodecTest {
     @Test
     void anUnknownTypeIsAnError() {
         assertThrows(IOException.class, () -> MessageCodec.read(input(new byte[] {99, 0, 0, 0, 0})));
+    }
+
+    @Test
+    void impossibleSizesAreRejectedBeforeMemoryIsUsed() throws Exception {
+        for (int size : new int[] {-1, Integer.MAX_VALUE}) {
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            DataOutputStream out = new DataOutputStream(bytes);
+            MessageCodec.write(out, new Message.AppendEntries(7, 8, 9, 6, List.of(), 5));
+            byte[] message = bytes.toByteArray();
+            // The number of entries is the last field of a message without entries.
+            java.nio.ByteBuffer.wrap(message).putInt(message.length - 4, size);
+            IOException e = assertThrows(IOException.class, () -> MessageCodec.read(input(message)));
+            assertEquals("invalid number of entries " + size, e.getMessage());
+        }
     }
 }

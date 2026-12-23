@@ -45,12 +45,13 @@ public final class Main {
     private static int runCli(List<String> options) {
         Console console = System.console();
         if (console != null) {
-            return Cli.run(options, new BufferedReader(console.reader()), System.out);
+            return Cli.run(options, new BufferedReader(console.reader()), System.out, Cli.TIMEOUT);
         }
         return Cli.run(
                 options,
                 new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8)),
-                new PrintStream(new FileOutputStream(FileDescriptor.out), true, StandardCharsets.UTF_8));
+                new PrintStream(new FileOutputStream(FileDescriptor.out), true, StandardCharsets.UTF_8),
+                Cli.TIMEOUT);
     }
 
     private static void exit(String message, int code) {

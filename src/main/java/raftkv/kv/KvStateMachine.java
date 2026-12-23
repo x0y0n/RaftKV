@@ -1,5 +1,6 @@
 package raftkv.kv;
 
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import raftkv.protocol.Reply;
@@ -26,6 +27,11 @@ public final class KvStateMachine {
                     entries.remove(delete.key()) == null ? new Reply.NotFound() : new Reply.Deleted();
             case Request.Status status -> throw new IllegalArgumentException("STATUS does not touch the data");
         };
+    }
+
+    /** A read-only view, used to compare nodes. */
+    public Map<String, String> contents() {
+        return Collections.unmodifiableMap(entries);
     }
 
     public int size() {

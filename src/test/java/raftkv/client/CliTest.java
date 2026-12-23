@@ -11,6 +11,7 @@ import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.AfterEach;
@@ -45,7 +46,8 @@ class CliTest {
         return Cli.run(
                 List.of(args),
                 new BufferedReader(new StringReader(input)),
-                new PrintStream(bytes, true, StandardCharsets.UTF_8));
+                new PrintStream(bytes, true, StandardCharsets.UTF_8),
+                Duration.ofSeconds(2));
     }
 
     private int runOnNode(String input, String... command) {
@@ -82,13 +84,19 @@ class CliTest {
     }
 
     @Test
+    void acceptsAListOfNodes() {
+        assertEquals(0, run("PUT a 1\nGET a\n", "1=127.0.0.1:" + node.clientPort()));
+        assertEquals(List.of("OK", "VALUE \"1\""), output());
+    }
+
+    @Test
     void reportsThatNoServerIsRunning() throws Exception {
         int freePort;
         try (ServerSocket socket = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
             freePort = socket.getLocalPort();
         }
         assertEquals(1, run("", "127.0.0.1:" + freePort, "GET", "a"));
-        assertTrue(output().get(0).startsWith("connection failed: "));
+        assertTrue(output().get(0).startsWith("ERR NO_LEADER "), output().get(0));
     }
 
     @Test
@@ -103,7 +111,7 @@ class CliTest {
                 }
             });
             assertEquals(1, run("", "127.0.0.1:" + server.getLocalPort(), "PUT", "a", "1"));
-            assertEquals(List.of("connection lost, the command may or may not have been executed"), output());
+            assertTrue(output().get(0).startsWith("ERR UNKNOWN_OUTCOME "), output().get(0));
         }
     }
 
@@ -112,6 +120,7 @@ class CliTest {
         assertEquals(2, run(""));
         assertEquals(2, run("", "localhost"));
         assertEquals(2, run("", "localhost:abc"));
+        assertEquals(2, run("", "1=localhost:7001,x"));
         assertTrue(output().get(0).startsWith("usage: "));
     }
 }

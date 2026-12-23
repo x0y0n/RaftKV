@@ -1,7 +1,9 @@
 package raftkv.raft;
 
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import java.util.function.LongSupplier;
@@ -29,10 +31,28 @@ public final class RaftNode {
     public static final int NO_LEADER = 0;
     /** Command of the empty entry that every new leader appends. */
     public static final String NO_OP = "";
+    public static final int MAX_ENTRIES_PER_MESSAGE = 1_000;
+    private static final int MAX_CHARACTERS_PER_MESSAGE = 512 * 1_024;
 
     private static final int MIN_ELECTION_TIMEOUT_MILLIS = 500;
     private static final int MAX_ELECTION_TIMEOUT_MILLIS = 1_000;
     private static final int HEARTBEAT_MILLIS = 100;
+
+    /** What the leader knows about one follower. */
+    private static final class Progress {
+        /** The first entry of the next request. A guess that rejections correct. */
+        long nextIndex;
+        /** The follower certainly has all entries up to here on disk. Never decreases. */
+        long matchIndex;
+        /** The last entry that the open request covers. */
+        long sentUpTo;
+        /** A request was sent and not answered yet. */
+        boolean waiting;
+
+        Progress(long nextIndex) {
+            this.nextIndex = nextIndex;
+        }
+    }
 
     private final int id;
     private final List<Integer> cluster;
@@ -50,6 +70,7 @@ public final class RaftNode {
     private int leaderId = NO_LEADER;
     private long commitIndex;
     private final Set<Integer> votes = new HashSet<>();
+    private final Map<Integer, Progress> followers = new HashMap<>(); // only valid while this node leads
     private long electionDeadline;
     private long heartbeatDeadline;
     private long electionsStarted;
@@ -98,8 +119,9 @@ public final class RaftNode {
         switch (message) {
             case Message.RequestVote request -> handleRequestVote(request);
             case Message.VoteReply reply -> handleVoteReply(reply);
-            case Message.AppendEntries heartbeat -> handleAppendEntries(heartbeat);
-            case Message.AppendReply reply -> { } // only its term matters, see above
+            case Message.AppendEntries request -> handleAppendEntries(request);
+            case Message.AppendAccepted reply -> handleAccepted(reply);
+            case Message.AppendRejected reply -> handleRejected(reply);
         }
     }
 
@@ -109,13 +131,18 @@ public final class RaftNode {
         advanceCommitIndex();
     }
 
-    /** Appends a command. Only allowed for the leader. Returns the index of the new entry. */
+    /** Appends a command and sends it to the followers. Only allowed for the leader. Returns the index of the new entry. */
     public long append(String command, long timestamp) {
         if (role != Role.LEADER) {
             throw new IllegalStateException("only the leader may append");
         }
         LogEntry entry = new LogEntry(log.lastIndex() + 1, term, timestamp, command);
-        log.append(entry, output.persist(new LogRecord.Entry(entry)));
+        store(entry);
+        for (int peer : cluster) {
+            if (peer != id && !followers.get(peer).waiting) {
+                sendEntries(peer);
+            }
+        }
         return entry.index();
     }
 
@@ -174,44 +201,140 @@ public final class RaftNode {
     private void becomeLeader() {
         role = Role.LEADER;
         leaderId = id;
-        append(NO_OP, 0);
-        sendHeartbeats();
+        followers.clear();
+        for (int peer : cluster) {
+            if (peer != id) {
+                followers.put(peer, new Progress(log.lastIndex() + 1));
+            }
+        }
+        heartbeatDeadline = clock.getAsLong() + HEARTBEAT_MILLIS;
+        append(NO_OP, 0); // also tells the others who leads
     }
 
-    // --- leader and followers
+    // --- leader
 
     private void sendHeartbeats() {
         heartbeatDeadline = clock.getAsLong() + HEARTBEAT_MILLIS;
         for (int peer : cluster) {
             if (peer != id) {
-                // Safe without waiting: the term is on disk, otherwise nobody would have voted for this node.
-                output.send(peer, new Message.AppendEntries(term, id));
+                sendEntries(peer);
             }
         }
     }
 
-    private void handleAppendEntries(Message.AppendEntries heartbeat) {
-        if (heartbeat.term() == term) {
+    /**
+     * Sends everything the follower does not have yet, up to the size limit. There is only one open request per
+     * follower, so new entries wait and share the next one. The heartbeat repeats a request that got lost.
+     */
+    private void sendEntries(int peer) {
+        Progress progress = followers.get(peer);
+        long previous = progress.nextIndex - 1;
+        List<LogEntry> entries =
+                log.slice(progress.nextIndex, MAX_ENTRIES_PER_MESSAGE, MAX_CHARACTERS_PER_MESSAGE);
+        progress.sentUpTo = previous + entries.size();
+        progress.waiting = true;
+        // Safe without waiting: the term is on disk, otherwise nobody would have voted for this node.
+        output.send(peer, new Message.AppendEntries(
+                term, id, previous, termAt(previous), entries, commitIndex));
+    }
+
+    private void handleAccepted(Message.AppendAccepted reply) {
+        if (role != Role.LEADER || reply.term() != term) {
+            return;
+        }
+        Progress progress = followers.get(reply.from());
+        progress.matchIndex = Math.max(progress.matchIndex, reply.matchIndex()); // replies may be late
+        progress.nextIndex = Math.max(progress.nextIndex, progress.matchIndex + 1);
+        advanceCommitIndex();
+        if (progress.waiting && progress.matchIndex >= progress.sentUpTo) {
+            progress.waiting = false;
+            if (progress.nextIndex <= log.lastIndex()) {
+                sendEntries(reply.from());
+            }
+        }
+    }
+
+    private void handleRejected(Message.AppendRejected reply) {
+        if (role != Role.LEADER || reply.term() != term) {
+            return;
+        }
+        Progress progress = followers.get(reply.from());
+        boolean outdated = reply.prevLogIndex() != progress.nextIndex - 1
+                || reply.prevLogIndex() <= progress.matchIndex;
+        if (!outdated) {
+            // One step back, or directly to the end of a shorter log.
+            progress.nextIndex = Math.max(
+                    progress.matchIndex + 1, Math.min(reply.prevLogIndex(), reply.lastLogIndex() + 1));
+            sendEntries(reply.from());
+        }
+    }
+
+    /**
+     * Commits the last entry that is on the disks of a majority, and with it all entries before. Only an entry of
+     * the current term may be counted (section 5.4.2): copies of an older entry can still be replaced, see Figure 8.
+     */
+    private void advanceCommitIndex() {
+        if (role != Role.LEADER) {
+            return;
+        }
+        long[] onDisk = cluster.stream()
+                .mapToLong(node -> node == id ? log.durableIndex() : followers.get(node).matchIndex)
+                .sorted()
+                .toArray();
+        long onMajority = onDisk[(onDisk.length - 1) / 2];
+        if (onMajority > commitIndex && log.get(onMajority).term() == term) {
+            commitIndex = onMajority;
+        }
+    }
+
+    // --- followers
+
+    private void handleAppendEntries(Message.AppendEntries request) {
+        if (request.term() == term) {
             if (role == Role.LEADER) {
-                throw new IllegalStateException("nodes " + id + " and " + heartbeat.from() + " both lead term " + term);
+                throw new IllegalStateException("nodes " + id + " and " + request.from() + " both lead term " + term);
             }
             role = Role.FOLLOWER;
-            leaderId = heartbeat.from();
+            leaderId = request.from();
             restartElectionTimer();
         }
-        output.sendWhenDurable(heartbeat.from(), new Message.AppendReply(term, id));
+        long previous = request.prevLogIndex();
+        if (request.term() < term || previous > log.lastIndex() || termAt(previous) != request.prevLogTerm()) {
+            output.sendWhenDurable(
+                    request.from(), new Message.AppendRejected(term, id, previous, log.lastIndex()));
+            return;
+        }
+        request.entries().forEach(this::appendOrReplace);
+        // Entries after this one were not checked, they may be left over from an old leader.
+        long matchIndex = previous + request.entries().size();
+        commitIndex = Math.max(commitIndex, Math.min(request.leaderCommit(), matchIndex));
+        output.sendWhenDurable(request.from(), new Message.AppendAccepted(term, id, matchIndex));
     }
 
-    /** Only entries of the current term are committed by counting copies (section 5.4.2). */
-    private void advanceCommitIndex() {
-        // shortcut: only a cluster of one node can commit, until milestone 4 adds replication
-        if (role == Role.LEADER && cluster.size() == 1
-                && log.durableIndex() > commitIndex && log.get(log.durableIndex()).term() == term) {
-            commitIndex = log.durableIndex();
+    /** Removes entries only at a real conflict. An old message must not cut off newer entries. */
+    private void appendOrReplace(LogEntry entry) {
+        if (entry.index() <= log.lastIndex()) {
+            if (log.get(entry.index()).term() == entry.term()) {
+                return; // same index and term: the same entry
+            }
+            if (entry.index() <= commitIndex) {
+                throw new IllegalStateException("the leader wants to replace the committed entry " + entry.index());
+            }
+            log.truncateFrom(entry.index());
         }
+        store(entry);
     }
 
     // --- helpers
+
+    private void store(LogEntry entry) {
+        log.append(entry, output.persist(new LogRecord.Entry(entry)));
+    }
+
+    /** Index 0 is the place before the first entry. */
+    private long termAt(long index) {
+        return index == 0 ? 0 : log.get(index).term();
+    }
 
     private void persistState() {
         output.persist(new LogRecord.State(term, votedFor));

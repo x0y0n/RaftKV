@@ -13,7 +13,8 @@ class DeterminismTest {
 
     static String trace(long seed) {
         return String.join("\n", RandomElectionTest.run(seed, false).trace)
-                + "\n" + String.join("\n", AcknowledgedWriteTest.run(seed, false).simulation().trace);
+                + "\n" + String.join("\n", AcknowledgedWriteTest.run(seed, false).simulation().trace)
+                + "\n" + String.join("\n", RandomReplicationTest.run(seed, false).simulation().trace);
     }
 
     @Test

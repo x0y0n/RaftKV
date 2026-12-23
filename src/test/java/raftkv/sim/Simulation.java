@@ -17,8 +17,10 @@ import java.util.function.BooleanSupplier;
 import raftkv.protocol.ProtocolException;
 import raftkv.protocol.Reply;
 import raftkv.protocol.RequestParser;
+import raftkv.raft.LogEntry;
 import raftkv.raft.LogRecord;
 import raftkv.raft.Message;
+import raftkv.raft.RaftLog;
 import raftkv.raft.RaftNode;
 import raftkv.server.DurabilityGate;
 import raftkv.server.Log;
@@ -57,6 +59,16 @@ final class Simulation {
         private int restarts; // events of an earlier life must not reach the new one
         private long durableTerm;
         private int networkGroup;
+        /** If set, every fsync of this machine takes exactly this long. */
+        int fixedFsyncDelay;
+        /** The entries that are certainly on the disk, rebuilt from the finished batches. */
+        private final List<LogEntry> onDisk = new ArrayList<>();
+
+        // How far the checks below have come.
+        private long checkedLogIndex;
+        private long checkedLogTerm;
+        private long checkedCommitIndex;
+        private long checkedApplied;
 
         Machine(int id) {
             this.id = id;
@@ -78,6 +90,8 @@ final class Simulation {
     double lossRate;
     double duplicateRate;
     int maxNetworkDelay = 5;
+    /** How often a message is very late. It then arrives after up to 3 seconds, so usually in a later term. */
+    double veryLateRate;
     int maxFsyncDelay = 5;
     /** How often the power fails in the middle of a write. Random crashes alone almost never hit this moment. */
     double powerLossDuringWriteRate;
@@ -99,6 +113,34 @@ final class Simulation {
     private final PriorityQueue<Event> events = new PriorityQueue<>();
     private long eventCount;
     private long now;
+
+    /** Decides whether a message may arrive. Directed tests use it to stop single messages. */
+    MessageFilter filter = (from, to, message) -> true;
+
+    interface MessageFilter {
+        boolean mayPass(int from, int to, Message message);
+    }
+
+    private record EntryId(long index, long term) {}
+
+    /** An entry, and the term of the entry before it. Equal facts everywhere mean equal logs (Log Matching). */
+    private record EntryFact(LogEntry entry, long previousTerm) {}
+
+    private record Committed(LogEntry entry, long inTerm) {}
+
+    private final Map<EntryId, EntryFact> entryFacts = new HashMap<>();
+    /** Position 0 is entry 1. An entry gets here when the first node counts it as committed. */
+    private final List<Committed> committed = new ArrayList<>();
+    private final Map<Long, String> dataAfterEntry = new HashMap<>();
+    private long messagesSent;
+    /** The newest message that arrived on each connection. */
+    private final Map<String, Long> newestArrived = new HashMap<>();
+    int duplicated;
+    int reordered;
+    /** Messages that arrived when the receiver was already in a later term. */
+    int fromAnOlderTerm;
+    /** How often a node had to replace entries because of a conflict. */
+    int conflicts;
 
     private final Map<Long, Integer> leaderOfTerm = new HashMap<>();
     private final Map<String, Integer> voteOfNodeInTerm = new HashMap<>();
@@ -145,7 +187,7 @@ final class Simulation {
         Event event = events.remove();
         now = event.time();
         event.action().run();
-        checkLeaders();
+        checkAll();
     }
 
     private void note(String text) {
@@ -177,6 +219,12 @@ final class Simulation {
         }
         var recovered = machine.logFile.recovered();
         machine.durableTerm = recovered.term();
+        machine.onDisk.clear();
+        machine.onDisk.addAll(recovered.entries());
+        machine.checkedLogIndex = 0;
+        machine.checkedLogTerm = 0;
+        machine.checkedCommitIndex = 0;
+        machine.checkedApplied = 0;
         note("start " + id + " term=" + recovered.term() + " vote=" + recovered.votedFor()
                 + " entries=" + recovered.entries().size() + " truncated=" + recovered.truncatedBytes());
         Log noLog = new Log(id, new PrintStream(OutputStream.nullOutputStream()));
@@ -282,7 +330,8 @@ final class Simulation {
     }
 
     private void writeNext(Machine machine, int life) {
-        schedule(1 + random.nextInt(maxFsyncDelay), () -> {
+        int delay = machine.fixedFsyncDelay > 0 ? machine.fixedFsyncDelay : 1 + random.nextInt(maxFsyncDelay);
+        schedule(delay, () -> {
             if (machine.restarts != life) {
                 return;
             }
@@ -294,8 +343,14 @@ final class Simulation {
             }
             machine.toWrite.remove();
             for (LogRecord record : batch.records()) {
-                if (record instanceof LogRecord.State state) {
-                    machine.durableTerm = state.term();
+                switch (record) {
+                    case LogRecord.State state -> machine.durableTerm = state.term();
+                    case LogRecord.Entry(LogEntry entry) -> {
+                        List<LogEntry> replaced = machine.onDisk.subList((int) entry.index() - 1, machine.onDisk.size());
+                        conflicts += replaced.isEmpty() ? 0 : 1;
+                        replaced.clear();
+                        machine.onDisk.add(entry);
+                    }
                 }
             }
             note("durable " + machine.id + " " + batch);
@@ -326,14 +381,18 @@ final class Simulation {
     }
 
     private void transmit(int from, int to, Message message) {
+        long number = ++messagesSent;
         int copies = random.nextDouble() < duplicateRate ? 2 : 1;
+        duplicated += copies - 1;
         for (int i = 0; i < copies; i++) {
             if (random.nextDouble() < lossRate) {
                 note("lost " + from + "->" + to + " " + message);
             } else {
                 // Independent delays also change the order of messages.
-                schedule(1 + random.nextInt(maxNetworkDelay), () -> {
-                    if (connected(from, to)) {
+                boolean veryLate = veryLateRate > 0 && random.nextDouble() < veryLateRate;
+                schedule(1 + random.nextInt(veryLate ? 3_000 : maxNetworkDelay), () -> {
+                    if (connected(from, to) && filter.mayPass(from, to, message)) {
+                        reordered += newestArrived.merge(from + "->" + to, number, Math::max) > number ? 1 : 0;
                         deliver(to, message);
                     }
                 });
@@ -346,6 +405,7 @@ final class Simulation {
         Machine machine = machines.get(to);
         if (machine.replica != null) {
             note("deliver " + to + " " + message);
+            fromAnOlderTerm += message.term() < machine.raft().term() ? 1 : 0;
             call(machine, machine.restarts, () -> machine.replica.receive(message));
         }
     }
@@ -397,20 +457,103 @@ final class Simulation {
     void stopFaults() {
         lossRate = 0;
         duplicateRate = 0;
+        veryLateRate = 0;
         powerLossDuringWriteRate = 0;
         healNetwork();
     }
 
     // --- rules that must always hold
 
-    private void checkLeaders() {
+    private void checkAll() {
         for (Machine machine : machines.values()) {
-            if (machine.isLeader()) {
-                long term = machine.raft().term();
-                Integer other = leaderOfTerm.putIfAbsent(term, machine.id);
-                if (other != null && other != machine.id) {
-                    violate("two leaders in term " + term + ": " + other + " and " + machine.id);
+            if (machine.replica != null) {
+                checkLeader(machine);
+                checkLogMatching(machine);
+                checkCommitted(machine);
+                checkData(machine);
+            }
+        }
+    }
+
+    private void checkLeader(Machine machine) {
+        if (!machine.isLeader()) {
+            return;
+        }
+        long term = machine.raft().term();
+        Integer other = leaderOfTerm.putIfAbsent(term, machine.id);
+        if (other != null && other != machine.id) {
+            violate("two leaders in term " + term + ": " + other + " and " + machine.id);
+        }
+        if (other == null) {
+            // Leader Completeness: a new leader has every entry that was committed in an earlier term.
+            for (Committed known : committed) {
+                if (known.inTerm() < term && !contains(machine.raft().log(), known.entry())) {
+                    violate("leader " + machine.id + " of term " + term + " misses committed " + known.entry());
                 }
+            }
+        }
+    }
+
+    private static boolean contains(RaftLog log, LogEntry entry) {
+        return entry.index() <= log.lastIndex() && log.get(entry.index()).equals(entry);
+    }
+
+    /** Only looks at entries that are new since the last check. */
+    private void checkLogMatching(Machine machine) {
+        RaftLog log = machine.raft().log();
+        long from = machine.checkedLogIndex;
+        if (from > log.lastIndex() || from > 0 && log.get(from).term() != machine.checkedLogTerm) {
+            from = 0; // entries were replaced
+        }
+        for (long index = from + 1; index <= log.lastIndex(); index++) {
+            LogEntry entry = log.get(index);
+            EntryFact fact = new EntryFact(entry, index == 1 ? 0 : log.get(index - 1).term());
+            EntryFact known = entryFacts.putIfAbsent(new EntryId(index, entry.term()), fact);
+            if (known != null && !known.equals(fact)) {
+                violate("logs do not match at node " + machine.id + ": " + fact + " and " + known);
+            }
+        }
+        machine.checkedLogIndex = log.lastIndex();
+        machine.checkedLogTerm = log.lastTerm();
+    }
+
+    private void checkCommitted(Machine machine) {
+        RaftLog log = machine.raft().log();
+        for (long index = machine.checkedCommitIndex + 1; index <= machine.raft().commitIndex(); index++) {
+            LogEntry entry = log.get(index);
+            if (index <= committed.size()) {
+                LogEntry known = committed.get((int) index - 1).entry();
+                if (!known.equals(entry)) {
+                    violate("node " + machine.id + " committed " + entry + " instead of " + known);
+                }
+            } else {
+                committed.add(new Committed(entry, machine.raft().term()));
+                checkOnMajorityOfDisks(entry);
+            }
+        }
+        machine.checkedCommitIndex = machine.raft().commitIndex();
+    }
+
+    private void checkOnMajorityOfDisks(LogEntry entry) {
+        long copies = machines.values().stream()
+                .filter(machine -> machine.onDisk.size() >= entry.index()
+                        && machine.onDisk.get((int) entry.index() - 1).equals(entry))
+                .count();
+        if (copies <= cluster.size() / 2) {
+            violate("committed with only " + copies + " copies on disk: " + entry);
+        }
+    }
+
+    /** State Machine Safety: after the same entry, every node has the same data. */
+    private void checkData(Machine machine) {
+        long applied = machine.replica.lastApplied();
+        if (applied != machine.checkedApplied) {
+            machine.checkedApplied = applied;
+            String data = new TreeMap<>(machine.replica.store().contents()).toString();
+            String known = dataAfterEntry.putIfAbsent(applied, data);
+            if (known != null && !known.equals(data)) {
+                violate("node " + machine.id + " has different data after entry " + applied + ": " + data
+                        + " instead of " + known);
             }
         }
     }
@@ -464,6 +607,18 @@ final class Simulation {
             }
         }
         return leader;
+    }
+
+    /** All machines run, agree on a leader and have applied every entry. */
+    boolean converged() {
+        Machine leader = agreedLeader();
+        return leader != null && machines.values().stream().allMatch(machine -> machine.replica != null
+                && machine.raft().log().lastIndex() == leader.raft().log().lastIndex()
+                && machine.replica.lastApplied() == leader.raft().log().lastIndex());
+    }
+
+    List<LogEntry> committedEntries() {
+        return committed.stream().map(Committed::entry).toList();
     }
 
     int leadersElected() {

@@ -7,15 +7,15 @@ Status: **approved, being implemented in milestones.** This document describes t
 | 1 | Protocol, single node in memory | done |
 | 2 | Durable log and recovery | done |
 | 3 | Election | done |
-| 4 | Replication | open |
+| 4 | Replication | done |
 | 5 | LRU, TTL, exactly-once writes | open |
 | 6 | Failure tests | open |
 | 7 | Docker, benchmark, README | open |
 
 GitHub Actions runs `./gradlew clean build` on Ubuntu and Windows for every push to `main`.
 
-Until milestone 4, a cluster of several nodes elects a leader but refuses GET, PUT and DELETE, because it cannot replicate
-them yet. A single node stores data. Until milestone 5, a node refuses `ttlSeconds` and `@clientId/seq` with an error instead of ignoring them.
+Until milestone 5, a node refuses `ttlSeconds` and `@clientId/seq` with an error instead of ignoring them, and the client
+repeats a command only if it was definitely not accepted.
 
 ## 1. Purpose
 
@@ -257,14 +257,16 @@ tries to connect again. Messages from ids that are not in `--nodes` are rejected
 ### Replication
 
 - The leader appends the command and sends `AppendEntries` with `prevLogIndex` and `prevLogTerm`.
-- At most one unanswered `AppendEntries` per follower, up to 1 MiB of entries. New entries wait and form the
+- At most one unanswered `AppendEntries` per follower, up to 1,000 entries or 512 Ki characters. New entries wait and form the
   next batch. The heartbeat resends, which repairs lost messages.
 - A follower deletes entries **only on a real conflict** (same index, different term). A delayed old message
   must not cut off newer entries.
 - A follower sets `commitIndex = min(leaderCommit, last index covered by this message)`, not the end of its
   own log, which could contain unchecked entries.
 - Messages are asynchronous, so a reply carries `matchIndex` itself. It is `prevLogIndex + number of entries`.
-  `matchIndex` on the leader only grows, so late and duplicated replies are harmless.
+  The leader must not use the current length of its own log: that log may have grown since the request.
+  `matchIndex` on the leader only grows within a term, and replies from older terms are ignored. So late and duplicated
+  replies are harmless.
 - A rejection returns the rejected `prevLogIndex` and the length of the follower's log. The leader steps back
   by one, or directly to the end of a shorter log.
 - The leader refuses new commands when 1,024 entries are not applied yet. A leader that is cut off or has a slow
@@ -381,7 +383,17 @@ without snapshots the log grows with every request anyway, and there is at most 
 
 ## 8. Client
 
-`KvClient` creates a random clientId and counts seq upwards. For one operation it keeps the same seq and
+**Since milestone 4.** `KvClient` knows all nodes and sends one command at a time.
+
+| What happened | Could it have been executed? | The client |
+|---|---|---|
+| Connection refused, `REDIRECT`, `NO_LEADER`, `OVERLOADED` | no | tries again, at the leader or the next node, for up to 10 s |
+| Connection lost after sending, no reply within 10 s, `UNKNOWN_OUTCOME` | **maybe** | reports `ERR UNKNOWN_OUTCOME` and **never** repeats the command |
+
+Repeating a command that was executed is not harmless. Client A sends `PUT x 1` and loses the connection, B writes
+`PUT x 2`, then the repeated `PUT x 1` of A destroys the value of B.
+
+**From milestone 5 on**, the servers recognise repeated commands, so the client can repeat them safely. `KvClient` creates a random clientId and counts seq upwards. For one operation it keeps the same seq and
 - follows `REDIRECT`,
 - tries the next node on connection errors, `NO_LEADER`, `OVERLOADED` and `UNKNOWN_OUTCOME`, with
   increasing random delays,
@@ -442,16 +454,27 @@ new election and no client reply before the fsync is done.
 **LRU cache.** Written test-first: capacity 1, updating an existing key, deleting head, tail and the only entry,
 eviction order after GET, and a long random run compared with a simple reference model.
 
+**Random replication runs.** `RandomReplicationTest` combines loss, delay (sometimes up to 3 s, so longer than several
+elections), duplication, reordering, partitions, power failures and process kills in one run, with 3 or 5 nodes and 4 clients.
+Every run must acknowledge at least 50 commands and have at least 2 leaders, otherwise it fails as too harmless. A
+second test checks that all kinds of faults really occur, including replaced log entries.
+
+**What the random tests do not find.** We broke two rules on purpose, and the random runs still passed: the current-term commit
+rule (2,000 seeds) and ignoring replies of older terms (100 seeds). Both bugs need a rare exact order of events. Only directed
+tests find them: `ReplicationTest.figure8` and `RaftNodeTest.repliesFromOlderTermsAreIgnored`. So many green random runs do not
+replace directed tests.
+
 Checked after every step:
 1. At most one leader per term
 2. Log matching: same index and term means identical logs up to there
 3. A committed entry never changes, and every new leader has all of them
 4. All nodes have the same state at the same applied index
+5. A committed entry is really on the disks of a majority
 
 Checked at the end, after the network heals:
-5. All nodes converge to the same state
-6. Every acknowledged write is in the log and was applied exactly once
-7. Linearizability: if A was answered before B was sent, A is before B in the log, and all results
+6. All nodes converge to the same state
+7. Every acknowledged write is in the log and was applied exactly once
+8. Linearizability: if A was answered before B was sent, A is before B in the log, and all results
    match a simple reference model replaying that order
 
 **Do the tests find bugs?** In milestone 6 we break rules on purpose (commit rule, vote persistence, fsync order,

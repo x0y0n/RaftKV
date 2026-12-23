@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.Map;
 import java.util.SortedMap;
 import java.util.TreeMap;
@@ -14,6 +15,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import raftkv.client.KvClient;
 import raftkv.protocol.Address;
 
 /** Three complete nodes with real sockets, threads and files. */
@@ -28,6 +30,8 @@ class ClusterTest {
 
     private final SortedMap<Integer, Address> addresses = TestPorts.cluster(3);
     private final Map<Integer, Node> nodes = new TreeMap<>();
+    /** Also contains nodes that are down, like the list of a real client. */
+    private final SortedMap<Integer, Address> clientAddresses = new TreeMap<>();
 
     @BeforeEach
     void startAll() throws Exception {
@@ -38,6 +42,7 @@ class ClusterTest {
 
     private void start(int id) throws Exception {
         nodes.put(id, new Node(new Config(id, "127.0.0.1", 0, dir.resolve("node" + id), addresses)));
+        clientAddresses.put(id, new Address("127.0.0.1", nodes.get(id).clientPort()));
     }
 
     @AfterEach
@@ -87,13 +92,36 @@ class ClusterTest {
         assertTrue(view(first).term() >= secondTerm);
         for (int id : nodes.keySet()) {
             try (TestClient client = new TestClient(nodes.get(id).clientPort())) {
-                String reply = client.send("GET a");
-                if (id == third) {
-                    assertTrue(reply.startsWith("ERR BAD_REQUEST "), reply);
-                } else {
-                    assertEquals("REDIRECT " + third, reply);
-                }
+                assertEquals(id == third ? "NOT_FOUND" : "REDIRECT " + third, client.send("GET a"));
             }
+        }
+    }
+
+    private KvClient client() {
+        return new KvClient(clientAddresses, Duration.ofSeconds(30));
+    }
+
+    @Test
+    void dataSurvivesTheLossOfTheLeaderAndReachesARestartedNode() throws Exception {
+        try (KvClient client = client()) {
+            for (int i = 0; i < 100; i++) {
+                assertEquals("OK", client.execute("PUT key" + i + " " + i));
+            }
+        }
+        int first = awaitLeader();
+        nodes.remove(first).close();
+        try (KvClient client = client()) {
+            for (int i = 0; i < 100; i++) {
+                assertEquals("VALUE \"" + i + "\"", client.execute("GET key" + i));
+            }
+            assertEquals("OK", client.execute("PUT new value"));
+        }
+        // The returned node and one other must be able to work alone, so the returned node must have caught up.
+        start(first);
+        nodes.remove(awaitLeader()).close();
+        try (KvClient client = client()) {
+            assertEquals("VALUE \"value\"", client.execute("GET new"));
+            assertEquals("VALUE \"99\"", client.execute("GET key99"));
         }
     }
 }

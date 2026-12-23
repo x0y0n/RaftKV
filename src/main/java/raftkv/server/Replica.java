@@ -38,11 +38,10 @@ public final class Replica {
         void send(int to, Message message);
     }
 
-    /** Limits the memory used when the disk is slower than the clients. */
+    /** Limits the memory used when the disk is slower than the clients or the majority is not reachable. */
     private static final int MAX_UNAPPLIED_ENTRIES = 1_024;
 
     private final int id;
-    private final List<Integer> cluster;
     private final Environment environment;
     private final Log eventLog;
     private final long startMillis;
@@ -66,7 +65,6 @@ public final class Replica {
     public Replica(int id, List<Integer> cluster, RecoveredLog recovered, Random random, Environment environment,
             Log eventLog) {
         this.id = id;
-        this.cluster = cluster;
         this.environment = environment;
         this.eventLog = eventLog;
         this.startMillis = environment.monotonicMillis();
@@ -132,6 +130,9 @@ public final class Replica {
 
     private void finishEvent() throws InterruptedException {
         applyCommittedEntries();
+        if (raft.role() != RaftNode.Role.LEADER) {
+            giveUpWaitingClients();
+        }
         gate.startWriting();
         logStateChange();
     }
@@ -150,10 +151,6 @@ public final class Replica {
             return raft.leaderId() == RaftNode.NO_LEADER
                     ? new Reply.Error(ErrorCode.NO_LEADER, "no leader is known, try again")
                     : new Reply.Redirect(raft.leaderId());
-        }
-        if (cluster.size() > 1) {
-            // shortcut: refuse instead of losing data, until milestone 4 adds replication
-            return new Reply.Error(ErrorCode.BAD_REQUEST, "a cluster of several nodes cannot store data yet");
         }
         if (raft.log().lastIndex() - lastApplied >= MAX_UNAPPLIED_ENTRIES) {
             return new Reply.Error(ErrorCode.OVERLOADED, "too many commands are waiting");
@@ -206,6 +203,15 @@ public final class Replica {
         }
     }
 
+    /** The next leader may keep or replace the entries of these clients, so nobody knows the outcome yet. */
+    private void giveUpWaitingClients() {
+        Reply unknown = new Reply.Error(ErrorCode.UNKNOWN_OUTCOME, "leadership lost, it may or may not be executed");
+        for (CompletableFuture<Reply> client : waiting.values()) {
+            gate.whenDurable(() -> client.complete(unknown)); // reveals that there is a new term
+        }
+        waiting.clear();
+    }
+
     private static Request parse(LogEntry entry) {
         try {
             return RequestParser.parse(entry.command());
@@ -230,5 +236,14 @@ public final class Replica {
 
     public RaftNode raft() {
         return raft;
+    }
+
+    public KvStateMachine store() {
+        return store;
+    }
+
+    /** The last entry whose command was executed on this node. */
+    public long lastApplied() {
+        return lastApplied;
     }
 }

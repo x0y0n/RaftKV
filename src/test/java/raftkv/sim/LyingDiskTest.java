@@ -30,6 +30,18 @@ class LyingDiskTest {
         assertFound("before it was on disk");
     }
 
+    @Test
+    void aClusterLosesAcknowledgedWritesAndTheCheckFindsIt() {
+        for (long seed = 1; seed <= 100; seed++) {
+            RandomReplicationTest.Run run = RandomReplicationTest.run(seed, true);
+            boolean found = run.simulation().violations.stream().anyMatch(text -> text.contains("copies on disk"));
+            if (found) {
+                return;
+            }
+        }
+        throw new AssertionError("no entry was committed too early in 100 runs");
+    }
+
     private static void assertFound(String violation) {
         for (long seed = 1; seed <= 300; seed++) {
             List<String> violations = RandomElectionTest.run(seed, true).violations;
