@@ -51,6 +51,7 @@ class TokensTest {
         "a\"b",            // quote inside a bare token
         "a\\b",            // backslash inside a bare token
         "a\tb",            // control character inside a bare token
+        "\"a\nb\"",       // a real line feed, it would end the line
     })
     void rejectsMalformedTokens(String line) {
         ProtocolException e = assertThrows(ProtocolException.class, () -> Tokens.split(line));

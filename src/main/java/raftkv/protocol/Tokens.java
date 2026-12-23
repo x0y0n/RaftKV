@@ -48,6 +48,9 @@ public final class Tokens {
                 }
                 return pos;
             }
+            if (c == '\n') {
+                throw bad("a line feed must be written as \\n"); // a client could send half a command otherwise
+            }
             if (c != '\\') {
                 out.append(c);
             } else if (pos < line.length()) {

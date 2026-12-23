@@ -7,6 +7,7 @@ import java.net.Socket;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.locks.LockSupport;
 
 /** Accepts a limited number of connections and serves each one in its own virtual thread. */
 final class TcpServer implements AutoCloseable {
@@ -14,6 +15,8 @@ final class TcpServer implements AutoCloseable {
     interface ConnectionHandler {
         void handle(Socket socket) throws IOException, InterruptedException;
     }
+
+    private static final long ACCEPT_RETRY_NANOS = 100_000_000;
 
     private final ServerSocket serverSocket = new ServerSocket();
     private final Set<Socket> connections = ConcurrentHashMap.newKeySet();
@@ -24,6 +27,8 @@ final class TcpServer implements AutoCloseable {
     private final Thread acceptor;
 
     /**
+     * Takes the port. Connections are accepted after {@link #start}.
+     *
      * @param serve handles a connection until it ends. The socket is closed afterwards.
      * @param refuse called instead if there are too many connections. Must not block.
      */
@@ -40,7 +45,11 @@ final class TcpServer implements AutoCloseable {
             throw new IOException("cannot listen on " + address + ": " + e.getMessage(), e);
         }
         // Not a daemon thread: it keeps the process alive.
-        acceptor = Thread.ofPlatform().name(name).start(this::acceptLoop);
+        acceptor = Thread.ofPlatform().name(name).unstarted(this::acceptLoop);
+    }
+
+    void start() {
+        acceptor.start();
     }
 
     int port() {
@@ -62,6 +71,8 @@ final class TcpServer implements AutoCloseable {
             } catch (IOException e) {
                 if (!serverSocket.isClosed()) {
                     log.error("accept_failed", e);
+                    // For example too many open files: without a pause, this loop would only fill the log.
+                    LockSupport.parkNanos(ACCEPT_RETRY_NANOS);
                 }
             } catch (InterruptedException e) {
                 throw new IllegalStateException("nobody interrupts this thread", e);
@@ -74,6 +85,7 @@ final class TcpServer implements AutoCloseable {
     private void run(Socket socket) {
         try (socket) {
             socket.setTcpNoDelay(true);
+            socket.setKeepAlive(true); // finds out if the other machine is gone, otherwise its place is never free again
             serve.handle(socket);
         } catch (IOException disconnected) {
             // Normal: the other side may leave at any time.

@@ -38,7 +38,11 @@ public final class PeerTransport implements AutoCloseable {
     private final Log log;
     private final TcpServer server;
 
-    /** @param nodes the addresses of all nodes including this one */
+    /**
+     * Takes the port. Nothing is sent or received before {@link #start}.
+     *
+     * @param nodes the addresses of all nodes including this one
+     */
     public PeerTransport(int id, String host, SortedMap<Integer, Address> nodes, int maxEntries, Receiver receiver,
             Log log) throws IOException {
         this.maxEntries = maxEntries;
@@ -51,7 +55,12 @@ public final class PeerTransport implements AutoCloseable {
         });
         this.server = new TcpServer("peer-acceptor", new InetSocketAddress(host, nodes.get(id).port()),
                 MAX_CONNECTIONS, this::serve, socket -> { }, log);
-        peers.values().forEach(Peer::start);
+    }
+
+    /** The receiver may be called, and may call {@link #send}, before this method returns. */
+    public void start() {
+        peers.values().forEach(peer -> peer.thread.start());
+        server.start();
     }
 
     /** Never blocks. The message is dropped if the queue is full. */
@@ -82,7 +91,7 @@ public final class PeerTransport implements AutoCloseable {
         private final int id;
         private final Address address;
         private final BlockingQueue<Message> queue = new ArrayBlockingQueue<>(QUEUE_CAPACITY);
-        private Thread thread;
+        private final Thread thread;
         private Socket socket; // null while there is no connection
         private DataOutputStream out;
         private boolean unreachable;
@@ -90,10 +99,7 @@ public final class PeerTransport implements AutoCloseable {
         Peer(int id, Address address) {
             this.id = id;
             this.address = address;
-        }
-
-        void start() {
-            thread = Thread.ofVirtual().name("peer-" + id).start(this::run);
+            this.thread = Thread.ofVirtual().name("peer-" + id).unstarted(this::run);
         }
 
         private void run() {
@@ -101,7 +107,7 @@ public final class PeerTransport implements AutoCloseable {
                 while (true) {
                     Message message = queue.take();
                     try {
-                        if (socket == null) {
+                        if (socket == null || socket.isClosed()) {
                             connect();
                         }
                         MessageCodec.write(out, message);
@@ -131,6 +137,20 @@ public final class PeerTransport implements AutoCloseable {
             socket = newSocket;
             unreachable = false;
             log.info("peer_connected", "peer", id);
+            Thread.ofVirtual().start(() -> closeWithOtherSide(newSocket));
+        }
+
+        /**
+         * The other side never sends anything here, so reading ends only with the connection. Without this, a write to
+         * a node that was restarted would seem to work, and the message would be lost.
+         */
+        private void closeWithOtherSide(Socket connection) {
+            try (connection) {
+                connection.getInputStream().read();
+            } catch (IOException connectionLost) {
+                // the same
+            }
+            log.info("peer_disconnected", "peer", id);
         }
 
         /** The next message tries to connect again. Heartbeats and elections set the pace, so no extra delay is needed. */

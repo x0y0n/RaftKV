@@ -245,7 +245,7 @@ class KvClientTest {
     @Test
     void invalidCommandsAreNotEvenSent() throws Exception {
         ScriptedServer one = node(1, "OK");
-        for (String command : List.of("FOO", "PUT a", "PUT a 1\nDELETE a")) {
+        for (String command : List.of("FOO", "PUT a", "PUT a 1\nDELETE a", "PUT a \"\nDELETE a\n\"")) {
             assertTrue(execute(command).startsWith("ERR BAD_REQUEST "), command);
         }
         assertEquals(List.of(), one.received);

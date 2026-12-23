@@ -33,6 +33,7 @@ public final class ClientServer implements AutoCloseable {
         this.requestTimeout = requestTimeout;
         this.server = new TcpServer("client-acceptor", address, maxConnections, this::serve,
                 socket -> write(socket, new Reply.Error(ErrorCode.OVERLOADED, "too many connections")), log);
+        server.start();
     }
 
     public int port() {

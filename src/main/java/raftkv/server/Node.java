@@ -59,6 +59,7 @@ public final class Node implements AutoCloseable {
             if (config.cluster().size() > 1) {
                 peers = new PeerTransport(config.id(), config.host(), config.nodes(), config.maxEntries(),
                         message -> loop.submit(new PeerMessage(message)), log);
+                peers.start(); // only now, because the answer to the first message already needs the field peers
             }
             clientServer = new ClientServer(
                     new InetSocketAddress(config.host(), config.clientPort()),

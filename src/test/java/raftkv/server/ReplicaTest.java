@@ -240,6 +240,31 @@ class ReplicaTest {
         assertEquals(new Reply.Ok(), second.getNow(null));
     }
 
+    /** The value is in the memory of the leader the whole time, but without a majority it may be outdated. */
+    @Test
+    void aLeaderWithoutAMajorityNeverAnswersAGet() throws Exception {
+        createLeaderOfThree();
+        CompletableFuture<Reply> put = send("PUT a 1");
+        replica.batchDurable(3);
+        replica.receive(new Message.AppendAccepted(1, 2, 2));
+        assertEquals(new Reply.Ok(), put.getNow(null));
+
+        // From now on, nobody confirms anything new. Late copies of old replies do not count.
+        CompletableFuture<Reply> get = send("GET a");
+        replica.batchDurable(4);
+        for (int i = 0; i < 1_000; i++) {
+            now += 100;
+            replica.tick();
+            replica.receive(new Message.AppendAccepted(1, 2 + i % 2, 2));
+        }
+        assertTrue(isLeader(), "it still believes that it leads");
+        assertFalse(get.isDone());
+
+        replica.receive(heartbeat(2, 3));
+        replica.batchDurable(5);
+        assertTrue(get.getNow(null).format().startsWith("ERR UNKNOWN_OUTCOME "), "and it never gets the value");
+    }
+
     @Test
     void waitingClientsLearnThatTheOutcomeIsUnknownWhenLeadershipIsLost() throws Exception {
         createLeaderOfThree();
