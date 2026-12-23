@@ -1,6 +1,21 @@
+# Build output
 .gradle/
 build/
-data/
+bin/
+out/
+*.class
+
+# IDE files
 .idea/
 *.iml
 .vscode/
+.classpath
+.project
+.settings/
+
+# Node data (raft.log) and log files
+data/
+*.log
+
+# Local secrets
+.env
