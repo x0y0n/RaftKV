@@ -8,14 +8,11 @@ Status: **approved, being implemented in milestones.** This document describes t
 | 2 | Durable log and recovery | done |
 | 3 | Election | done |
 | 4 | Replication | done |
-| 5 | LRU, TTL, exactly-once writes | open |
+| 5 | LRU, TTL, exactly-once writes | done |
 | 6 | Failure tests | open |
 | 7 | Docker, benchmark, README | open |
 
 GitHub Actions runs `./gradlew clean build` on Ubuntu and Windows for every push to `main`.
-
-Until milestone 5, a node refuses `ttlSeconds` and `@clientId/seq` with an error instead of ignoring them, and the client
-repeats a command only if it was definitely not accepted.
 
 ## 1. Purpose
 
@@ -205,6 +202,7 @@ if the client wanted to send `PUT a 100`.
 | `ERR BAD_REQUEST ...` | Syntax error | no |
 | `ERR TOO_LARGE ...` | Limit exceeded. An overlong line is skipped up to its end, the connection stays usable. | no |
 | `ERR STALE_SEQUENCE ...` | This client already used a higher seq | not by this request |
+| `ERR SEQUENCE_REUSED ...` | This client already used this seq for a different command | no |
 | `ERR UNKNOWN_OUTCOME ...` | Timeout (5 s) or leadership lost | **maybe** |
 
 `UNKNOWN_OUTCOME` is separate on purpose. The entry may still commit later, so claiming failure would be a lie.
@@ -334,15 +332,33 @@ is synced too, so that a new file cannot disappear after a power failure. Window
 `apply(entry)` depends only on the log, never on the clock, randomness or the iteration order of a hash map.
 Same log, same state.
 
+**An acknowledged write can disappear later, on purpose.** Raft guarantees that no crash of a minority undoes it. But
+RaftKV is a cache with a maximum size: a later write can evict the key, and a TTL can expire it. That is cache behavior, not
+data loss, because it follows from the log and happens on all nodes at the same entry. The README says this too.
+
 **Time.** Each entry carries the wall-clock time of the leader that created it. A new leader's clock may be
-behind, so the state machine uses `now = max(previous now, entry timestamp)`. Time never runs backwards, and every
+behind, so the state machine uses `time = max(previous time, entry timestamp)`. Time never runs backwards, and every
 node calculates the same value.
 
-**TTL.** `expiresAt = now + ttl`. A key is expired if `now >= expiresAt` and is removed when it is next accessed.
-Expired keys that nobody touches use a slot until LRU evicts them.
+**A leader with a wrong clock expires keys at the wrong time.** All nodes still agree, but:
+
+| Clock of the leader | Effect |
+|---|---|
+| Ahead | Existing keys expire too early. After the clock is corrected, or with the next leader, time stands still until the correct clocks have caught up. Meanwhile keys live too long. |
+| Behind | Time stands still until this clock has caught up, so keys live too long. |
+
+The nodes should therefore use NTP. RaftKV does not detect a wrong clock.
+
+**TTL.** `expiresAt = time + ttl`. A key is expired if `time >= expiresAt`. **Before every command, all expired keys are
+removed.** So an expired key can neither be read nor cost a live key its place. To find them, a `TreeSet` holds the entries
+with a TTL in the order of their expiry. That costs O(log n), but only for keys with a TTL.
+
+Time moves only with the log. Without new commands, expired keys stay in memory and in the `keys` field of `STATUS`, but the
+next command removes them before it is executed.
 
 **LRU.** Maximum number of entries, default 10,000. PUT and a successful GET make a key the most recently used.
-If a new key exceeds the limit, the least recently used one is evicted, whether it is expired or not.
+If a new key exceeds the limit, the least recently used one is evicted. The order is part of the replicated state: GETs are
+in the log too, so it is the same on all nodes and after a restart.
 
 `LruCache` is written by hand with a `HashMap` and a doubly linked list, not with `LinkedHashMap`. The map
 finds a node in O(1), and the list moves or removes a node in O(1) because each node knows both neighbours.
@@ -352,23 +368,31 @@ So `get`, `put` and `remove` are all O(1).
 final class LruCache<K, V> {
     LruCache(int capacity)
     V get(K key);              // null if missing, otherwise becomes most recently used
-    void put(K key, V value);  // becomes most recently used, may evict the oldest
+    V put(K key, V value);     // becomes most recently used, returns the evicted value or null
     V remove(K key);           // null if missing
     int size();
-    List<K> keysByRecency();   // most recent first, O(n), only for comparing replicas in tests
+    List<V> valuesByRecency(); // most recent first, O(n), only for comparing nodes
 }
 ```
 
-**The limit must be the same on all nodes**, otherwise they evict different keys and diverge. Nodes exchange it
-when they connect and refuse the connection if it differs.
+**The limit must be the same on all nodes**, otherwise they evict different keys and diverge. A connection
+between nodes starts with the limit of the sender. If it differs, the receiver logs `max_entries_differs` once and ignores
+everything on this connection.
 
-**Exactly-once writes.** For each clientId, the state machine stores the last seq and its reply:
+**Exactly-once writes.** The decision is made **when an entry is applied**, not when a request arrives. If a client repeats a
+write because the reply was lost, the first attempt may be in the log without being committed yet. Then the same command is
+in the log twice, and only the order of the log can decide which one counts.
+
+For each clientId, the state machine stores the last seq, the command and its reply:
 
 | Incoming seq | Action |
 |---|---|
 | higher than last | execute, store seq and reply |
-| equal | do not execute, return the stored reply |
+| equal, same command | do not execute, return the stored original reply |
+| equal, different command | do not execute, `ERR SEQUENCE_REUSED` |
 | lower | do not execute, `ERR STALE_SEQUENCE` |
+
+A write that is not executed changes nothing, not even the eviction order.
 
 **The session table is separate from the LRU cache.** It is its own `HashMap`, does not count towards the
 entry limit, and is never touched by eviction or TTL. A retry returns the original stored reply, even if the key
@@ -383,21 +407,23 @@ without snapshots the log grows with every request anyway, and there is at most 
 
 ## 8. Client
 
-**Since milestone 4.** `KvClient` knows all nodes and sends one command at a time.
+Every `KvClient`, and so every CLI process, creates a random clientId (UUID). It has at most one open request and gives every
+write the next seq. It knows all nodes and keeps trying for 10 s:
 
 | What happened | Could it have been executed? | The client |
 |---|---|---|
-| Connection refused, `REDIRECT`, `NO_LEADER`, `OVERLOADED` | no | tries again, at the leader or the next node, for up to 10 s |
-| Connection lost after sending, no reply within 10 s, `UNKNOWN_OUTCOME` | **maybe** | reports `ERR UNKNOWN_OUTCOME` and **never** repeats the command |
+| Connection refused, `REDIRECT`, `NO_LEADER`, `OVERLOADED` | no | tries again, at the leader or the next node |
+| Connection lost, no reply in time, `UNKNOWN_OUTCOME` | maybe | tries again at the next node, **with the same clientId and seq** |
+| Any other reply | clear | returns it |
 
-Repeating a command that was executed is not harmless. Client A sends `PUT x 1` and loses the connection, B writes
-`PUT x 2`, then the repeated `PUT x 1` of A destroys the value of B.
+If the time is over, it reports `NO_LEADER` only if no attempt could have been executed, otherwise `UNKNOWN_OUTCOME`.
 
-**From milestone 5 on**, the servers recognise repeated commands, so the client can repeat them safely. `KvClient` creates a random clientId and counts seq upwards. For one operation it keeps the same seq and
-- follows `REDIRECT`,
-- tries the next node on connection errors, `NO_LEADER`, `OVERLOADED` and `UNKNOWN_OUTCOME`, with
-  increasing random delays,
-- gives up after 10 s and says honestly if the outcome is unknown.
+Without the same seq, repeating would not be harmless: client A sends `PUT x 1` and loses the connection, B writes `PUT x 2`,
+then the repeated `PUT x 1` of A destroys the value of B.
+
+A repeated GET has no seq. It changes no data and returns the current value, which is a correct answer at that moment.
+
+If a user interrupts the CLI and types the write again, that is a new process with a new clientId, so it is a new write.
 
 Piped input and output of the CLI are UTF-8. On Windows, Java receives command line *arguments* in the system's
 character set, so characters outside it (such as emoji) must be piped or typed in interactive mode.
@@ -455,7 +481,8 @@ new election and no client reply before the fsync is done.
 eviction order after GET, and a long random run compared with a simple reference model.
 
 **Random replication runs.** `RandomReplicationTest` combines loss, delay (sometimes up to 3 s, so longer than several
-elections), duplication, reordering, partitions, power failures and process kills in one run, with 3 or 5 nodes and 4 clients.
+elections), duplication, reordering, partitions, power failures, process kills and jumping clocks in one run, with 3 or 5 nodes and 4
+clients that repeat commands. Only 5 of 8 keys fit, many have a TTL, and some clients use wrong sequence numbers.
 Every run must acknowledge at least 50 commands and have at least 2 leaders, otherwise it fails as too harmless. A
 second test checks that all kinds of faults really occur, including replaced log entries.
 
@@ -475,14 +502,15 @@ Checked after every step:
 1. At most one leader per term
 2. Log matching: same index and term means identical logs up to there
 3. A committed entry never changes, and every new leader has all of them
-4. All nodes have the same state at the same applied index
+4. All nodes have the same state at the same applied index: data, eviction order, expiry times, sessions and time. This also
+   compares a restarted node with the time before its crash
 5. A committed entry is really on the disks of a majority
 
 Checked at the end, after the network heals:
 6. All nodes converge to the same state
 7. Every acknowledged write is in the log and was applied exactly once
 8. Linearizability: if A was answered before B was sent, A is before B in the log, and all results
-   match a simple reference model replaying that order
+   match `ReferenceModel`, a second and very simple implementation, replaying that order
 
 **Do the tests find bugs?** In milestone 6 we break rules on purpose (commit rule, vote persistence, fsync order,
 truncation) and check that the suite fails for each one. The results go into the README.
@@ -514,6 +542,7 @@ This list also goes into the README.
 - If a network connection breaks without an error, TCP may need a long time to notice. Until then, messages to that node are lost.
 - No CheckQuorum: a cut-off leader still believes it leads. It cannot commit or answer reads, and its clients
   time out and try another node.
-- TTL precision depends on the leader's clock. A leader whose clock is far ahead lets keys expire too early.
+- TTL depends on the leader's clock. A wrong clock lets keys expire too early or too late (section 7).
+- An acknowledged write can be evicted later when the store is full. This is intended (section 7).
 - Changing the entry limit requires stopping all nodes first.
 - Raft tolerates crashes, not malicious nodes.

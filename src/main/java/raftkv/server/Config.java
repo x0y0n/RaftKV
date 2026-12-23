@@ -13,21 +13,26 @@ import raftkv.protocol.Address;
  * Settings of one node. Client port 0 means "any free port".
  *
  * @param nodes where the nodes of the cluster, including this one, talk to each other. Empty for a cluster of one.
+ * @param maxEntries how many keys the store keeps, the same on all nodes
  */
-public record Config(int id, String host, int clientPort, Path dataDir, SortedMap<Integer, Address> nodes) {
+public record Config(int id, String host, int clientPort, Path dataDir, SortedMap<Integer, Address> nodes,
+        int maxEntries) {
 
     public static final String USAGE =
             "--id <number> --client-port <port> [--host <address to listen on>] [--data-dir <directory>]"
-            + " [--nodes 1=<host>:<port>,2=<host>:<port>,3=<host>:<port>]";
+            + " [--nodes 1=<host>:<port>,2=<host>:<port>,3=<host>:<port>] [--max-entries <number>]";
 
     /** There is no authentication, so a node is only reachable from outside if that is configured. */
     private static final String DEFAULT_HOST = "127.0.0.1";
 
-    private static final Set<String> OPTIONS = Set.of("--id", "--client-port", "--host", "--data-dir", "--nodes");
+    private static final int DEFAULT_MAX_ENTRIES = 10_000;
 
-    /** A cluster of one node. */
+    private static final Set<String> OPTIONS =
+            Set.of("--id", "--client-port", "--host", "--data-dir", "--nodes", "--max-entries");
+
+    /** A cluster of one node with the default size. */
     public Config(int id, String host, int clientPort, Path dataDir) {
-        this(id, host, clientPort, dataDir, Collections.emptySortedMap());
+        this(id, host, clientPort, dataDir, Collections.emptySortedMap(), DEFAULT_MAX_ENTRIES);
     }
 
     /** The ids of all nodes including this one. */
@@ -50,6 +55,7 @@ public record Config(int id, String host, int clientPort, Path dataDir, SortedMa
                 throw new IllegalArgumentException(name + " is given twice");
             }
         }
+        options.putIfAbsent("--max-entries", String.valueOf(DEFAULT_MAX_ENTRIES));
         int id = number(options, "--id", 1, Integer.MAX_VALUE);
         SortedMap<Integer, Address> nodes = options.containsKey("--nodes")
                 ? Address.parseCluster(options.get("--nodes")) : Collections.emptySortedMap();
@@ -61,7 +67,8 @@ public record Config(int id, String host, int clientPort, Path dataDir, SortedMa
                 options.getOrDefault("--host", DEFAULT_HOST),
                 number(options, "--client-port", 0, 65_535),
                 Path.of(options.getOrDefault("--data-dir", "data/node-" + id)),
-                nodes);
+                nodes,
+                number(options, "--max-entries", 1, Integer.MAX_VALUE));
     }
 
     private static int number(Map<String, String> options, String name, int min, int max) {

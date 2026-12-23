@@ -2,20 +2,16 @@ package raftkv.sim;
 
 import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
+import java.util.Random;
 import raftkv.protocol.ErrorCode;
-import raftkv.protocol.ProtocolException;
 import raftkv.protocol.Reply;
-import raftkv.protocol.Request;
-import raftkv.protocol.RequestParser;
 import raftkv.raft.LogEntry;
 import raftkv.raft.RaftLog;
 
 /**
- * Simulated clients and a record of what they saw. Each client sends one command at a time. Like the real client,
- * it tries again only if the command was definitely not accepted.
+ * Simulated clients and a record of what they saw. Like the real client, each has a random id and one command at a
+ * time, and repeats a command without a clear answer with the same number, also at another node.
  */
 final class History {
 
@@ -25,7 +21,8 @@ final class History {
         final long start;
         long end = Long.MAX_VALUE; // never, as long as there is no result
         Reply result; // null if the outcome is unknown
-        LogEntry entry; // null if no node accepted the command
+        LogEntry answeredBy; // the attempt that gave the result
+        final List<LogEntry> attempts = new ArrayList<>(); // only those that a leader accepted
 
         Operation(String line, long start) {
             this.line = line;
@@ -34,163 +31,201 @@ final class History {
 
         @Override
         public String toString() {
-            return line + " [" + start + "-" + end + "] " + result + " " + entry;
+            return line + " [" + start + "-" + end + "] " + result + " " + attempts;
         }
     }
 
-    private static final int KEYS = 5;
-    private static final int CLIENT_TIMEOUT = 2_000;
+    private static final class Client {
+        String id;
+        long seq;
+        int target;
+    }
+
+    private static final int KEYS = 8;
+    private static final int ATTEMPT_TIMEOUT = 1_000;
+    private static final int GIVE_UP_AFTER = 8_000;
 
     private final Simulation simulation;
+    private final Random random;
     private final long until;
     final List<Operation> operations = new ArrayList<>();
+    private int clientCount;
 
     History(Simulation simulation, int clients, long until) {
         this.simulation = simulation;
+        this.random = simulation.random;
         this.until = until;
         for (int i = 0; i < clients; i++) {
-            nextOperation(1 + i % simulation.machines.size());
+            Client client = new Client();
+            client.target = randomNode();
+            startNewProcess(client);
+            nextOperation(client);
         }
     }
 
-    private void nextOperation(int target) {
-        simulation.schedule(1 + simulation.random.nextInt(60), () -> {
+    private void startNewProcess(Client client) {
+        client.id = "c" + ++clientCount;
+        client.seq = 0;
+    }
+
+    private void nextOperation(Client client) {
+        simulation.schedule(1 + random.nextInt(60), () -> {
             if (simulation.now() < until) {
-                Operation operation = new Operation(randomCommand(), simulation.now());
+                if (random.nextInt(100) == 0) {
+                    startNewProcess(client);
+                }
+                Operation operation = new Operation(randomCommand(client), simulation.now());
                 operations.add(operation);
-                attempt(operation, target);
+                attempt(client, operation);
             }
         });
     }
 
-    private String randomCommand() {
-        String key = "k" + simulation.random.nextInt(KEYS);
-        return switch (simulation.random.nextInt(5)) {
-            case 0, 1 -> "PUT " + key + " v" + operations.size(); // every value is unique
-            case 2 -> "DELETE " + key;
+    private String randomCommand(Client client) {
+        String key = "k" + random.nextInt(KEYS);
+        String put = "PUT " + key + " v" + operations.size(); // every value is unique
+        return switch (random.nextInt(20)) {
+            case 0, 1, 2, 3, 4 -> nextId(client) + put;
+            case 5, 6, 7, 8 -> nextId(client) + put + " " + (1 + random.nextInt(4));
+            case 9, 10, 11 -> nextId(client) + "DELETE " + key;
+            case 12 -> client.seq > 1 ? "@" + client.id + "/" + (client.seq - 1) + " " + put : "GET " + key; // wrong
+            case 13 -> client.seq > 0 ? "@" + client.id + "/" + client.seq + " " + put : "GET " + key; // wrong
             default -> "GET " + key;
         };
     }
 
-    private void attempt(Operation operation, int target) {
-        Simulation.Machine machine = simulation.machines.get(target);
+    private static String nextId(Client client) {
+        return "@" + client.id + "/" + ++client.seq + " ";
+    }
+
+    private void attempt(Client client, Operation operation) {
+        if (simulation.now() - operation.start > GIVE_UP_AFTER) {
+            nextOperation(client);
+            return;
+        }
+        Simulation.Machine machine = simulation.machines.get(client.target);
         if (machine.replica == null) {
-            tryLater(operation); // connection refused, so nothing was accepted
+            tryLater(client, operation); // connection refused
             return;
         }
         RaftLog log = machine.raft().log();
         long lastIndex = log.lastIndex();
         boolean[] finished = {false};
-        var future = simulation.request(target, operation.line);
-        if (machine.replica != null && log.lastIndex() > lastIndex) {
-            operation.entry = log.get(log.lastIndex());
+        var future = simulation.request(client.target, operation.line);
+        LogEntry entry = machine.replica != null && log.lastIndex() > lastIndex ? log.get(log.lastIndex()) : null;
+        if (entry != null) {
+            operation.attempts.add(entry);
         }
         future.thenAccept(reply -> {
             if (!finished[0]) {
                 finished[0] = true;
-                handle(operation, target, reply);
+                handle(client, operation, entry, reply);
             }
         });
-        simulation.schedule(CLIENT_TIMEOUT, () -> {
+        simulation.schedule(ATTEMPT_TIMEOUT, () -> {
             if (!finished[0]) {
-                finished[0] = true; // also covers a crash of the node: the outcome stays unknown
-                nextOperation(randomNode());
+                finished[0] = true; // also covers a crash of the node
+                tryLater(client, operation);
             }
         });
     }
 
-    private void handle(Operation operation, int target, Reply reply) {
-        switch (reply) {
-            case Reply.Redirect(int leader) -> simulation.schedule(1, () -> attempt(operation, leader));
-            case Reply.Error(ErrorCode code, String message)
-                    when code == ErrorCode.NO_LEADER || code == ErrorCode.OVERLOADED -> tryLater(operation);
-            case Reply.Error error -> nextOperation(randomNode());
-            default -> {
-                operation.end = simulation.now();
-                operation.result = reply;
-                nextOperation(target);
-            }
+    private void handle(Client client, Operation operation, LogEntry entry, Reply reply) {
+        if (reply instanceof Reply.Redirect(int leader)) {
+            client.target = leader;
+            simulation.schedule(1, () -> attempt(client, operation));
+        } else if (reply instanceof Reply.Error error
+                && error.code() != ErrorCode.STALE_SEQUENCE && error.code() != ErrorCode.SEQUENCE_REUSED) {
+            tryLater(client, operation);
+        } else {
+            operation.end = simulation.now();
+            operation.result = reply;
+            operation.answeredBy = entry;
+            nextOperation(client);
         }
     }
 
-    private void tryLater(Operation operation) {
-        simulation.schedule(20 + simulation.random.nextInt(100), () -> attempt(operation, randomNode()));
+    private void tryLater(Client client, Operation operation) {
+        client.target = randomNode();
+        simulation.schedule(20 + random.nextInt(100), () -> attempt(client, operation));
     }
 
     private int randomNode() {
-        return 1 + simulation.random.nextInt(simulation.machines.size());
+        return 1 + random.nextInt(simulation.machines.size());
     }
 
     long acknowledged() {
         return operations.stream().filter(operation -> operation.result != null).count();
     }
 
-    long unknown() {
-        return operations.stream().filter(operation -> operation.result == null && operation.entry != null).count();
+    long refused() {
+        return operations.stream().filter(operation -> operation.result instanceof Reply.Error).count();
+    }
+
+    /** Writes that are in the log more than once. */
+    long repeatedInLog(List<LogEntry> committed) {
+        return operations.stream()
+                .filter(operation -> operation.line.startsWith("@")
+                        && operation.attempts.stream().filter(entry -> isIn(committed, entry)).count() > 1)
+                .count();
+    }
+
+    private static boolean isIn(List<LogEntry> committed, LogEntry entry) {
+        return entry.index() <= committed.size() && committed.get((int) entry.index() - 1).equals(entry);
     }
 
     /**
      * Checks that the results are linearizable. The log already is one order of all commands, so it is enough to
-     * check that this order fits: every result is what a simple map gives in log order, and a command that ended
+     * check that this order fits: every result is what a simple model gives in log order, and a command that ended
      * before another one started also comes first in the log. Returns the problems.
      */
     List<String> check(List<LogEntry> committed) {
         List<String> problems = new ArrayList<>();
-        List<Reply> expected = replay(committed);
-        List<Operation> inLog = new ArrayList<>();
-        for (Operation operation : operations) {
-            boolean isInLog = operation.entry != null && operation.entry.index() <= committed.size()
-                    && committed.get((int) operation.entry.index() - 1).equals(operation.entry);
-            if (isInLog) {
-                inLog.add(operation);
-                Reply reply = expected.get((int) operation.entry.index() - 1);
-                if (operation.result != null && !operation.result.equals(reply)) {
-                    problems.add("wrong result, expected " + reply + ": " + operation);
-                }
-            } else if (operation.result != null) {
-                problems.add("acknowledged but lost: " + operation);
+        ReferenceModel model = new ReferenceModel(simulation.maxEntries);
+        List<Reply> expected = committed.stream().map(model::apply).toList();
+        for (Simulation.Machine machine : simulation.machines.values()) {
+            String difference = machine.replica == null || machine.replica.lastApplied() != committed.size()
+                    ? null : model.difference(machine.replica.store().snapshot());
+            if (difference != null) {
+                problems.add("wrong state on node " + machine.id + ": " + difference);
             }
         }
 
-        List<Operation> byEnd = inLog.stream().sorted(Comparator.comparingLong(o -> o.end)).toList();
+        List<Operation> answered = new ArrayList<>();
+        for (Operation operation : operations) {
+            if (operation.result == null) {
+                continue;
+            }
+            if (!isIn(committed, operation.answeredBy)) {
+                problems.add("acknowledged but lost: " + operation);
+                continue;
+            }
+            answered.add(operation);
+            Reply reply = expected.get((int) operation.answeredBy.index() - 1);
+            if (!sameReply(operation.result, reply)) {
+                problems.add("wrong result, expected " + reply + ": " + operation);
+            }
+        }
+
+        answered.sort(Comparator.comparingLong(operation -> operation.end));
         int next = 0;
         long highestEnded = 0;
-        for (Operation operation : inLog) { // sorted by start
-            while (next < byEnd.size() && byEnd.get(next).end < operation.start) {
-                highestEnded = Math.max(highestEnded, byEnd.get(next++).entry.index());
+        for (Operation operation : operations) { // sorted by start
+            while (next < answered.size() && answered.get(next).end < operation.start) {
+                highestEnded = Math.max(highestEnded, answered.get(next++).answeredBy.index());
             }
-            if (operation.entry.index() < highestEnded) {
-                problems.add("entry " + highestEnded + " had already ended before this started: " + operation);
+            for (LogEntry attempt : operation.attempts) {
+                if (isIn(committed, attempt) && attempt.index() < highestEnded) {
+                    problems.add("entry " + highestEnded + " had already ended before this started: " + operation);
+                }
             }
         }
         return problems;
     }
 
-    /** A second, very simple implementation of the store. Position 0 is the result of entry 1. */
-    private static List<Reply> replay(List<LogEntry> committed) {
-        Map<String, String> data = new HashMap<>();
-        List<Reply> replies = new ArrayList<>();
-        for (LogEntry entry : committed) {
-            replies.add(entry.command().isEmpty() ? null : switch (parse(entry.command())) {
-                case Request.Put put -> {
-                    data.put(put.key(), put.value());
-                    yield new Reply.Ok();
-                }
-                case Request.Get get -> data.containsKey(get.key())
-                        ? new Reply.Value(data.get(get.key())) : new Reply.NotFound();
-                case Request.Delete delete -> data.remove(delete.key()) != null
-                        ? new Reply.Deleted() : new Reply.NotFound();
-                case Request.Status status -> throw new IllegalStateException("STATUS in the log");
-            });
-        }
-        return replies;
-    }
-
-    private static Request parse(String line) {
-        try {
-            return RequestParser.parse(line);
-        } catch (ProtocolException e) {
-            throw new IllegalStateException(e);
-        }
+    /** The text of an error is only for humans. */
+    private static boolean sameReply(Reply actual, Reply expected) {
+        return actual instanceof Reply.Error a && expected instanceof Reply.Error b
+                ? a.code() == b.code() : actual.equals(expected);
     }
 }

@@ -14,8 +14,6 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
 
 /** One complete node, used over a real socket. */
 class NodeTest {
@@ -61,7 +59,7 @@ class NodeTest {
         client.send("GET a");
         String status = client.send("STATUS");
         assertTrue(status.matches("STATUS id=1 role=LEADER term=1 leader=1 keys=1 commands=2 last_index=3 commit_index=3"
-                + " applied_index=3 elections=1 fsyncs=4 uptime_seconds=\\d+"), status);
+                + " applied_index=3 evictions=0 expirations=0 elections=1 fsyncs=4 uptime_seconds=\\d+"), status);
     }
 
     @Test
@@ -110,11 +108,15 @@ class NodeTest {
         assertTrue(client.send("STATUS").contains(" commands=2 "));
     }
 
-    @ParameterizedTest
-    @ValueSource(strings = {"PUT a 1 60", "@c/1 PUT a 1", "@c/1 DELETE a"})
-    void refusesFeaturesThatAreNotBuiltYet(String line) throws Exception {
-        assertTrue(client.send(line).startsWith("ERR BAD_REQUEST "));
-        assertEquals("NOT_FOUND", client.send("GET a"));
+    @Test
+    void aRepeatedWriteIsExecutedOnlyOnce() throws Exception {
+        assertEquals("OK", client.send("PUT a 1 60"));
+        assertEquals("DELETED", client.send("@c/1 DELETE a"));
+        assertEquals("DELETED", client.send("@c/1 DELETE a"));
+        assertTrue(client.send("@c/1 DELETE b").startsWith("ERR SEQUENCE_REUSED "));
+        assertEquals("OK", client.send("@c/2 PUT a 1"));
+        assertTrue(client.send("@c/1 DELETE a").startsWith("ERR STALE_SEQUENCE "));
+        assertEquals("VALUE \"1\"", client.send("GET a"));
     }
 
     @Test

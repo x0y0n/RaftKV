@@ -5,6 +5,7 @@ import java.io.BufferedOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.util.HashMap;
@@ -18,6 +19,8 @@ import raftkv.raft.Message;
 /**
  * Sends messages to the other nodes and receives theirs. Each node opens one connection to every other node and
  * only sends on it. Messages may get lost: Raft repeats what is important.
+ *
+ * <p>A connection starts with the entry limit of the sender. With different limits, nodes would evict different keys.
  */
 public final class PeerTransport implements AutoCloseable {
 
@@ -30,13 +33,15 @@ public final class PeerTransport implements AutoCloseable {
     private static final int CONNECT_TIMEOUT_MILLIS = 500;
 
     private final Map<Integer, Peer> peers = new HashMap<>();
+    private final int maxEntries;
     private final Receiver receiver;
     private final Log log;
     private final TcpServer server;
 
     /** @param nodes the addresses of all nodes including this one */
-    public PeerTransport(int id, String host, SortedMap<Integer, Address> nodes, Receiver receiver, Log log)
-            throws IOException {
+    public PeerTransport(int id, String host, SortedMap<Integer, Address> nodes, int maxEntries, Receiver receiver,
+            Log log) throws IOException {
+        this.maxEntries = maxEntries;
         this.receiver = receiver;
         this.log = log;
         nodes.forEach((peerId, address) -> {
@@ -56,6 +61,13 @@ public final class PeerTransport implements AutoCloseable {
 
     private void serve(Socket socket) throws IOException, InterruptedException {
         DataInputStream in = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
+        int otherLimit = in.readInt();
+        if (otherLimit != maxEntries) {
+            log.info("max_entries_differs", "own", maxEntries, "other", otherLimit,
+                    "address", socket.getRemoteSocketAddress());
+            in.transferTo(OutputStream.nullOutputStream()); // closing would only cause endless reconnects
+            return;
+        }
         for (Message message = MessageCodec.read(in); message != null; message = MessageCodec.read(in)) {
             if (!peers.containsKey(message.from())) {
                 log.info("unknown_peer_rejected", "id", message.from(), "address", socket.getRemoteSocketAddress());
@@ -111,6 +123,7 @@ public final class PeerTransport implements AutoCloseable {
                 newSocket.connect(new InetSocketAddress(address.host(), address.port()), CONNECT_TIMEOUT_MILLIS);
                 newSocket.setTcpNoDelay(true);
                 out = new DataOutputStream(new BufferedOutputStream(newSocket.getOutputStream()));
+                out.writeInt(maxEntries);
             } catch (IOException e) {
                 newSocket.close();
                 throw e;

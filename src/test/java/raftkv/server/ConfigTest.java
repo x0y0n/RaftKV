@@ -38,6 +38,12 @@ class ConfigTest {
     }
 
     @Test
+    void parsesTheMaximumNumberOfEntries() {
+        assertEquals(10_000, parse("--id 1 --client-port 7001").maxEntries());
+        assertEquals(5, parse("--id 1 --client-port 7001 --max-entries 5").maxEntries());
+    }
+
+    @Test
     void parsesTheOtherNodes() {
         Config config = parse("--id 2 --client-port 7002 --nodes 1=a:8001,2=b:8002,3=c:8003");
         assertEquals(List.of(1, 2, 3), config.cluster());
@@ -52,6 +58,7 @@ class ConfigTest {
         "--id 1 --client-port 65536", "--id 1 --client-port -1",
         "--id 1 --client-port 7001 --unknown 5", "id 1 --client-port 7001",
         "--id 1 --id 2 --client-port 7001",
+        "--id 1 --client-port 7001 --max-entries 0", "--id 1 --client-port 7001 --max-entries x",
         "--id 4 --client-port 7001 --nodes 1=a:8001,2=b:8002", "--id 1 --client-port 7001 --nodes x",
     })
     void rejectsInvalidOptions(String args) {

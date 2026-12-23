@@ -14,6 +14,7 @@ import java.util.Random;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.BooleanSupplier;
+import raftkv.kv.KvStateMachine;
 import raftkv.protocol.ProtocolException;
 import raftkv.protocol.Reply;
 import raftkv.protocol.RequestParser;
@@ -61,6 +62,8 @@ final class Simulation {
         private int networkGroup;
         /** If set, every fsync of this machine takes exactly this long. */
         int fixedFsyncDelay;
+        /** How wrong the time of day is on this machine. */
+        long clockError;
         /** The entries that are certainly on the disk, rebuilt from the finished batches. */
         private final List<LogEntry> onDisk = new ArrayList<>();
 
@@ -97,6 +100,9 @@ final class Simulation {
     double powerLossDuringWriteRate;
     /** The disk reports "durable" before the fsync. This is a bug that the checks must find. */
     boolean lyingDisk;
+    int maxEntries = 10_000;
+    /** How fast the time of day runs. The nodes only see it in the log, so this is the same as a shorter TTL. */
+    int clockSpeed = 1;
 
     final Random random;
     final TreeMap<Integer, Machine> machines = new TreeMap<>();
@@ -131,7 +137,7 @@ final class Simulation {
     private final Map<EntryId, EntryFact> entryFacts = new HashMap<>();
     /** Position 0 is entry 1. An entry gets here when the first node counts it as committed. */
     private final List<Committed> committed = new ArrayList<>();
-    private final Map<Long, String> dataAfterEntry = new HashMap<>();
+    private final Map<Long, KvStateMachine.Snapshot> stateAfterEntry = new HashMap<>();
     private long messagesSent;
     /** The newest message that arrived on each connection. */
     private final Map<String, Long> newestArrived = new HashMap<>();
@@ -228,7 +234,7 @@ final class Simulation {
         note("start " + id + " term=" + recovered.term() + " vote=" + recovered.votedFor()
                 + " entries=" + recovered.entries().size() + " truncated=" + recovered.truncatedBytes());
         Log noLog = new Log(id, new PrintStream(OutputStream.nullOutputStream()));
-        machine.replica = new Replica(id, cluster, recovered, timeouts, environment(machine), noLog);
+        machine.replica = new Replica(id, cluster, maxEntries, recovered, timeouts, environment(machine), noLog);
         tickForever(machine, machine.restarts, 0);
     }
 
@@ -299,7 +305,7 @@ final class Simulation {
 
             @Override
             public long wallClockMillis() {
-                return WALL_CLOCK_START + now;
+                return WALL_CLOCK_START + now * clockSpeed + machine.clockError;
             }
 
             @Override
@@ -470,7 +476,7 @@ final class Simulation {
                 checkLeader(machine);
                 checkLogMatching(machine);
                 checkCommitted(machine);
-                checkData(machine);
+                checkState(machine);
             }
         }
     }
@@ -544,15 +550,18 @@ final class Simulation {
         }
     }
 
-    /** State Machine Safety: after the same entry, every node has the same data. */
-    private void checkData(Machine machine) {
+    /**
+     * State Machine Safety: after the same entry, every node has the same data, eviction order, expiry times and
+     * sessions. A restarted node starts again at entry 1, so this also compares it with the time before.
+     */
+    private void checkState(Machine machine) {
         long applied = machine.replica.lastApplied();
         if (applied != machine.checkedApplied) {
             machine.checkedApplied = applied;
-            String data = new TreeMap<>(machine.replica.store().contents()).toString();
-            String known = dataAfterEntry.putIfAbsent(applied, data);
-            if (known != null && !known.equals(data)) {
-                violate("node " + machine.id + " has different data after entry " + applied + ": " + data
+            KvStateMachine.Snapshot state = machine.replica.store().snapshot();
+            KvStateMachine.Snapshot known = stateAfterEntry.putIfAbsent(applied, state);
+            if (known != null && !known.equals(state)) {
+                violate("node " + machine.id + " has a different state after entry " + applied + ": " + state
                         + " instead of " + known);
             }
         }

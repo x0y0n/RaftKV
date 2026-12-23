@@ -41,7 +41,7 @@ class ClusterTest {
     }
 
     private void start(int id) throws Exception {
-        nodes.put(id, new Node(new Config(id, "127.0.0.1", 0, dir.resolve("node" + id), addresses)));
+        nodes.put(id, new Node(new Config(id, "127.0.0.1", 0, dir.resolve("node" + id), addresses, 200)));
         clientAddresses.put(id, new Address("127.0.0.1", nodes.get(id).clientPort()));
     }
 

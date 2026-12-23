@@ -51,12 +51,13 @@ public final class Node implements AutoCloseable {
                 "truncated_bytes", recovered.truncatedBytes());
         this.logFile = logFile;
         this.replica = new Replica(
-                config.id(), config.cluster(), recovered, new Random(), new RealEnvironment(), log);
+                config.id(), config.cluster(), config.maxEntries(), recovered, new Random(),
+                new RealEnvironment(), log);
         this.loop = new EventLoop<>("event-loop", this::handle, onFatal);
         this.writer = new EventLoop<>("log-writer", this::writeToDisk, onFatal);
         try {
             if (config.cluster().size() > 1) {
-                peers = new PeerTransport(config.id(), config.host(), config.nodes(),
+                peers = new PeerTransport(config.id(), config.host(), config.nodes(), config.maxEntries(),
                         message -> loop.submit(new PeerMessage(message)), log);
             }
             clientServer = new ClientServer(

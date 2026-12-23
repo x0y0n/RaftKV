@@ -11,6 +11,7 @@ import java.util.List;
 import java.util.Random;
 import java.util.concurrent.CompletableFuture;
 import org.junit.jupiter.api.Test;
+import raftkv.kv.KvStateMachine;
 import raftkv.protocol.Reply;
 import raftkv.protocol.RequestParser;
 import raftkv.raft.LogEntry;
@@ -53,7 +54,7 @@ class ReplicaTest {
                 sent.add(to + " " + message);
             }
         };
-        replica = new Replica(1, cluster, new RecoveredLog(0, 0, List.of(recovered), 0), new Random(1), environment,
+        replica = new Replica(1, cluster, 3, new RecoveredLog(0, 0, List.of(recovered), 0), new Random(1), environment,
                 new Log(1, new PrintStream(OutputStream.nullOutputStream())));
     }
 
@@ -138,7 +139,8 @@ class ReplicaTest {
     @Test
     void refusedRequestsAreNotWritten() throws Exception {
         createSingleLeader();
-        assertTrue(answer("PUT a 1 60").startsWith("ERR BAD_REQUEST "));
+        create(List.of(1, 2, 3));
+        assertTrue(answer("PUT a 1").startsWith("ERR NO_LEADER "));
         assertEquals(List.of(), written);
     }
 
@@ -177,7 +179,33 @@ class ReplicaTest {
         replica.batchDurable(3);
         now += 7_000;
         assertEquals("STATUS id=1 role=LEADER term=1 leader=1 keys=1 commands=1 last_index=2 commit_index=2"
-                + " applied_index=2 elections=1 fsyncs=3 uptime_seconds=7", answer("STATUS"));
+                + " applied_index=2 evictions=0 expirations=0 elections=1 fsyncs=3 uptime_seconds=7", answer("STATUS"));
+    }
+
+    /** The first attempt is not committed yet when the second arrives, so only the state machine can decide. */
+    @Test
+    void theSameWriteTwiceInTheLogIsExecutedOnce() throws Exception {
+        createSingleLeader(new LogEntry(1, 0, 5, "PUT a 1"));
+        CompletableFuture<Reply> first = send("@c/1 DELETE a");
+        CompletableFuture<Reply> second = send("@c/1 DELETE a");
+        CompletableFuture<Reply> other = send("@c/1 DELETE b");
+        replica.batchDurable(3);
+        replica.batchDurable(4);
+        assertEquals(new Reply.Deleted(), first.getNow(null));
+        assertEquals(new Reply.Deleted(), second.getNow(null), "the stored reply, not NOT_FOUND");
+        assertTrue(other.getNow(null).format().startsWith("ERR SEQUENCE_REUSED "));
+        assertEquals(5, replica.raft().log().lastIndex(), "all three are in the log");
+    }
+
+    @Test
+    void theTimeInTheLogDecidesAboutTheTtl() throws Exception {
+        createSingleLeader();
+        send("PUT a 1 10");
+        replica.batchDurable(3);
+        wallClock += 10_000;
+        CompletableFuture<Reply> get = send("GET a");
+        replica.batchDurable(4);
+        assertEquals(new Reply.NotFound(), get.getNow(null));
     }
 
     // --- three nodes
@@ -251,7 +279,8 @@ class ReplicaTest {
         assertEquals(0, replica.lastApplied(), "committed, but not on the own disk yet");
         replica.batchDurable(1);
         assertEquals(1, replica.lastApplied());
-        assertEquals(java.util.Map.of("a", "1"), replica.store().contents());
+        assertEquals(List.of(new KvStateMachine.Entry("a", "1", KvStateMachine.NEVER)),
+                replica.store().snapshot().entries());
     }
 
     /**

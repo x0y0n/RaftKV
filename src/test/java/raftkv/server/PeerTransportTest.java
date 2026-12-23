@@ -26,7 +26,11 @@ class PeerTransportTest {
     private final BlockingQueue<Message> receivedByTwo = new LinkedBlockingQueue<>();
 
     private PeerTransport transport(int id, PeerTransport.Receiver receiver) throws IOException {
-        PeerTransport transport = new PeerTransport(id, "127.0.0.1", nodes, receiver, new Log(id));
+        return transport(id, 10, receiver);
+    }
+
+    private PeerTransport transport(int id, int maxEntries, PeerTransport.Receiver receiver) throws IOException {
+        PeerTransport transport = new PeerTransport(id, "127.0.0.1", nodes, maxEntries, receiver, new Log(id));
         open.add(transport);
         return transport;
     }
@@ -86,9 +90,26 @@ class PeerTransportTest {
         transport(2, receivedByTwo::add);
         try (Socket stranger = new Socket("127.0.0.1", nodes.get(2).port())) {
             stranger.setSoTimeout(30_000);
-            MessageCodec.write(new DataOutputStream(stranger.getOutputStream()), heartbeat(9, 7));
+            DataOutputStream out = new DataOutputStream(stranger.getOutputStream());
+            out.writeInt(10);
+            MessageCodec.write(out, heartbeat(9, 7));
             assertTrue(stranger.getInputStream().read() < 0, "the connection must be closed");
             assertNull(receivedByTwo.poll());
         }
+    }
+
+    /** With different limits they would evict different keys and no longer have the same data. */
+    @Test
+    void nodesWithADifferentEntryLimitIgnoreEachOther() throws Exception {
+        PeerTransport one = transport(1, 11, message -> {});
+        PeerTransport two = transport(2, 10, receivedByTwo::add);
+        for (int i = 0; i < 20; i++) {
+            one.send(2, heartbeat(1, 1));
+            assertNull(receivedByTwo.poll(10, TimeUnit.MILLISECONDS));
+        }
+        // The counterpart: with the same limit, the same messages arrive.
+        one.close();
+        assertNotNull(sendUntilReceived(transport(1, 10, message -> {}), heartbeat(1, 1)));
+        two.close();
     }
 }

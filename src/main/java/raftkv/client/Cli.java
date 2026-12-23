@@ -16,7 +16,7 @@ import raftkv.protocol.Tokens;
 public final class Cli {
 
     public static final String USAGE = "<host>:<port> | 1=<host>:<port>,2=<host>:<port>,... [command]";
-    /** Longer than the timeout of the server, so that the server can report its own timeout. */
+    /** Long enough for an election and several attempts. */
     public static final Duration TIMEOUT = Duration.ofSeconds(10);
 
     /** Key for a single address without an id. Real ids start at 1, so a redirect is shown to the user. */

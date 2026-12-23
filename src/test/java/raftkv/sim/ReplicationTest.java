@@ -6,12 +6,13 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.List;
-import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.stream.LongStream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
+import raftkv.kv.KvStateMachine;
 import raftkv.protocol.Reply;
 import raftkv.raft.LogEntry;
 import raftkv.raft.LogRecord;
@@ -93,7 +94,8 @@ class ReplicationTest {
         assertTrue(simulation.runUntil(simulation::converged, 20_000));
         for (Simulation.Machine machine : simulation.machines.values()) {
             assertEquals(entry(2, 3), machine.raft().log().get(2), "node " + machine.id);
-            assertEquals(Map.of("k", "t3"), machine.replica.store().contents());
+            assertEquals(List.of(new KvStateMachine.Entry("k", "t3", KvStateMachine.NEVER)),
+                    machine.replica.store().snapshot().entries());
         }
         assertEquals(List.of(), simulation.violations);
     }
@@ -120,7 +122,7 @@ class ReplicationTest {
         simulation.start(behind);
         Simulation.Machine follower = simulation.machines.get(behind);
         assertTrue(simulation.runUntil(() -> follower.replica.lastApplied() == leader.replica.lastApplied(), 3_000));
-        assertEquals(leader.replica.store().contents(), follower.replica.store().contents());
+        assertEquals(leader.replica.store().snapshot(), follower.replica.store().snapshot());
         long messages = simulation.sent.stream()
                 .filter(sent -> sent.to() == behind && sent.message() instanceof Message.AppendEntries)
                 .count();
@@ -155,6 +157,80 @@ class ReplicationTest {
         assertTrue(stale.getNow(null).format().startsWith("ERR UNKNOWN_OUTCOME "), "" + stale.getNow(null));
         assertEquals(new Reply.Value("new"), execute(simulation, simulation.agreedLeader(), "GET a"));
         assertEquals(List.of(), simulation.violations);
+    }
+
+    // --- retries, eviction and expiry across leaders and restarts
+
+    /** The write is committed, but the client does not get the reply and asks the next leader. */
+    @Test
+    void aRetryAtANewLeaderReturnsTheOriginalReply() {
+        Simulation simulation = new Simulation(1, 3);
+        simulation.startAll();
+        Simulation.Machine first = awaitLeader(simulation);
+        execute(simulation, first, "PUT a 1");
+        assertEquals(new Reply.Deleted(), execute(simulation, first, "@c/1 DELETE a"));
+        simulation.runFor(200); // the followers also learn that it is committed
+        simulation.crash(first.id, Simulation.Crash.POWER_LOSS);
+
+        Simulation.Machine second = awaitNewLeader(simulation, first);
+        assertEquals(new Reply.Ok(), execute(simulation, second, "PUT a 2"));
+        assertEquals(new Reply.Deleted(), execute(simulation, second, "@c/1 DELETE a"));
+        assertEquals(new Reply.Value("2"), execute(simulation, second, "GET a"));
+        assertEquals(List.of(), simulation.violations);
+    }
+
+    @Test
+    void theWholeStateIsTheSameAfterARestartOfAllNodes() {
+        Simulation simulation = new Simulation(1, 3);
+        simulation.maxEntries = 3;
+        simulation.startAll();
+        Simulation.Machine leader = awaitLeader(simulation);
+        for (String command : List.of("@c/1 PUT a 1", "PUT b 1 60", "PUT c 1 1", "GET a", "GET b",
+                "@d/9 PUT d 1", "GET b")) {
+            execute(simulation, leader, command);
+        }
+        simulation.runFor(200);
+        KvStateMachine.Snapshot before = leader.replica.store().snapshot();
+        assertEquals(List.of("b", "d", "a"),
+                before.entries().stream().map(KvStateMachine.Entry::key).toList(), "c was evicted");
+        assertEquals(Set.of("c", "d"), before.sessions().keySet());
+
+        for (int id = 1; id <= 3; id++) {
+            simulation.crash(id, Simulation.Crash.POWER_LOSS);
+        }
+        simulation.startAll();
+        assertTrue(simulation.runUntil(simulation::converged, 20_000));
+        for (Simulation.Machine machine : simulation.machines.values()) {
+            assertEquals(before, machine.replica.store().snapshot(), "node " + machine.id);
+        }
+        assertEquals(List.of(), simulation.violations);
+    }
+
+    /** The second leader is 40 seconds behind the first. A key must not come back or live longer than its TTL. */
+    @Test
+    void theClockOfASlowLeaderDoesNotMoveTimeBack() {
+        Simulation simulation = new Simulation(1, 3);
+        simulation.startAll();
+        Simulation.Machine first = awaitLeader(simulation);
+        simulation.machines.values().stream().filter(machine -> machine != first)
+                .forEach(machine -> machine.clockError = -40_000);
+        execute(simulation, first, "PUT a 1 1");
+        simulation.runFor(1_000);
+        assertEquals(new Reply.NotFound(), execute(simulation, first, "GET a"));
+        long time = first.replica.store().snapshot().time();
+        simulation.crash(first.id, Simulation.Crash.PROCESS_KILL);
+
+        Simulation.Machine second = awaitNewLeader(simulation, first);
+        assertEquals(new Reply.NotFound(), execute(simulation, second, "GET a"));
+        assertEquals(time, second.replica.store().snapshot().time());
+        assertEquals(List.of(), simulation.violations);
+    }
+
+    private static Simulation.Machine awaitNewLeader(Simulation simulation, Simulation.Machine old) {
+        assertTrue(simulation.runUntil(() -> simulation.machines.values().stream()
+                .anyMatch(machine -> machine != old && machine.isLeader()), 20_000));
+        return simulation.machines.values().stream()
+                .filter(machine -> machine != old && machine.isLeader()).findFirst().orElseThrow();
     }
 
     // --- slow disks
@@ -193,7 +269,7 @@ class ReplicationTest {
         simulation.runFor(20_000);
         assertEquals(leader, simulation.agreedLeader());
         assertEquals(term, leader.raft().term());
-        assertEquals(leader.replica.store().contents(), follower.replica.store().contents());
+        assertEquals(leader.replica.store().snapshot(), follower.replica.store().snapshot());
         assertEquals(List.of(), simulation.violations);
     }
 }

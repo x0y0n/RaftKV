@@ -1,6 +1,7 @@
 package raftkv.client;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
@@ -42,6 +43,11 @@ class KvClientTest {
                     }
                 }
             });
+        }
+
+        /** The commands without {@code @clientId/seq}. */
+        List<String> commands() {
+            return received.stream().map(line -> line.replaceFirst("^@\\S+ ", "")).toList();
         }
 
         private void serve(Socket connection) {
@@ -94,7 +100,7 @@ class KvClientTest {
         }
     }
 
-    // --- definitely not accepted: try again
+    // --- definitely not accepted: look for the leader
 
     @Test
     void followsARedirectAndRemembersTheLeader() throws Exception {
@@ -105,9 +111,9 @@ class KvClientTest {
             assertEquals("OK", client.execute("PUT a 1"));
             assertEquals("OK", client.execute("PUT a 2"));
         }
-        assertEquals(List.of("PUT a 1"), one.received);
-        assertEquals(List.of(), two.received);
-        assertEquals(List.of("PUT a 1", "PUT a 2"), three.received);
+        assertEquals(List.of("PUT a 1"), one.commands());
+        assertEquals(List.of(), two.commands());
+        assertEquals(List.of("PUT a 1", "PUT a 2"), three.commands());
     }
 
     @Test
@@ -134,57 +140,95 @@ class KvClientTest {
         assertEquals("REDIRECT 9", execute("PUT a 1"));
     }
 
-    // --- maybe executed: never try again
+    // --- maybe executed: try again with the same id, so that the servers recognise it
 
-    @Test
-    void neverRepeatsACommandWithUnknownOutcome() throws Exception {
-        ScriptedServer one = node(1, "ERR UNKNOWN_OUTCOME leadership lost", "OK");
-        ScriptedServer two = node(2, "OK");
-        assertEquals("ERR UNKNOWN_OUTCOME leadership lost", execute("PUT a 1"));
-        assertEquals(List.of("PUT a 1"), one.received);
-        assertEquals(List.of(), two.received);
+    /** The first attempt goes to node 1, the next one to node 2. Both must get exactly the same line. */
+    private void assertRepeatedWithTheSameId(ScriptedServer one, ScriptedServer two, String command) throws Exception {
+        assertEquals("OK", execute(command, Duration.ofSeconds(3)));
+        assertEquals(1, one.received.size());
+        assertEquals(one.received, two.received);
+        assertTrue(one.received.getFirst().matches("@[0-9a-f-]{36}/1 " + command), one.received.getFirst());
     }
 
     @Test
-    void neverRepeatsACommandAfterALostConnection() throws Exception {
-        ScriptedServer one = node(1, HANG_UP, "OK");
-        ScriptedServer two = node(2, "OK");
-        for (String command : List.of("PUT a 1", "DELETE a", "GET a")) {
-            one.received.clear();
-            String reply = execute(command);
-            assertTrue(reply.startsWith("ERR UNKNOWN_OUTCOME "), reply);
-            assertEquals(List.of(command), one.received);
+    void repeatsAWriteWithUnknownOutcome() throws Exception {
+        assertRepeatedWithTheSameId(node(1, "ERR UNKNOWN_OUTCOME leadership lost"), node(2, "OK"), "PUT a 1");
+    }
+
+    @Test
+    void repeatsAWriteAfterALostConnection() throws Exception {
+        assertRepeatedWithTheSameId(node(1, HANG_UP), node(2, "OK"), "DELETE a");
+    }
+
+    @Test
+    void repeatsAWriteWithoutAnswer() throws Exception {
+        assertRepeatedWithTheSameId(node(1, STAY_SILENT), node(2, "OK"), "PUT a 1 60");
+    }
+
+    @Test
+    void repeatsAReadWithoutAnId() throws Exception {
+        ScriptedServer one = node(1, HANG_UP);
+        ScriptedServer two = node(2, "NOT_FOUND");
+        assertEquals("NOT_FOUND", execute("GET a"));
+        assertEquals(List.of("GET a"), one.received);
+        assertEquals(List.of("GET a"), two.received);
+    }
+
+    @Test
+    void everyWriteGetsTheNextNumberAndEveryClientItsOwnId() throws Exception {
+        ScriptedServer one = node(1, "OK");
+        try (KvClient client = new KvClient(nodes, Duration.ofSeconds(20))) {
+            client.execute("PUT a 1");
+            client.execute("GET a");
+            client.execute("DELETE a");
         }
-        assertEquals(List.of(), two.received);
+        execute("PUT a 1");
+        String firstId = one.received.get(0).replaceFirst("/.*", "");
+        assertEquals(firstId + "/2 DELETE a", one.received.get(2));
+        assertTrue(one.received.get(3).endsWith("/1 PUT a 1"));
+        assertFalse(one.received.get(3).startsWith(firstId));
     }
 
     @Test
-    void neverRepeatsACommandWithoutAnswer() throws Exception {
-        ScriptedServer one = node(1, STAY_SILENT);
-        ScriptedServer two = node(2, "OK");
+    void anIdFromTheUserIsKept() throws Exception {
+        ScriptedServer one = node(1, "OK");
+        execute("@me/7 PUT a 1");
+        assertEquals(List.of("@me/7 PUT a 1"), one.received);
+    }
+
+    /** "Not executed" would be a lie, even if the last attempts did not reach any node. */
+    @Test
+    void saysThatTheOutcomeIsUnknownIfNoAttemptWasAnswered() throws Exception {
+        node(1, HANG_UP);
+        deadNode(2);
         String reply = execute("PUT a 1", Duration.ofMillis(300));
         assertTrue(reply.startsWith("ERR UNKNOWN_OUTCOME "), reply);
-        assertEquals(List.of("PUT a 1"), one.received);
-        assertEquals(List.of(), two.received);
     }
 
     @Test
-    void theNextCommandWorksAfterALostConnection() throws Exception {
-        ScriptedServer one = node(1, HANG_UP, "OK");
-        try (KvClient client = new KvClient(nodes, Duration.ofSeconds(20))) {
-            assertTrue(client.execute("PUT a 1").startsWith("ERR UNKNOWN_OUTCOME "));
-            assertEquals("OK", client.execute("PUT a 2"));
-        }
-        assertEquals(List.of("PUT a 1", "PUT a 2"), one.received);
+    void anUnknownRedirectTargetDoesNotHideAnUnknownOutcome() throws Exception {
+        node(1, HANG_UP, "REDIRECT 9");
+        String reply = execute("PUT a 1");
+        assertTrue(reply.startsWith("ERR UNKNOWN_OUTCOME "), reply);
     }
 
     // --- other replies
 
     @Test
     void otherErrorsAreFinal() throws Exception {
-        ScriptedServer one = node(1, "ERR BAD_REQUEST unknown command");
+        ScriptedServer one = node(1, "ERR SEQUENCE_REUSED other command");
         node(2, "OK");
-        assertEquals("ERR BAD_REQUEST unknown command", execute("FOO"));
+        assertEquals("ERR SEQUENCE_REUSED other command", execute("@me/1 PUT a 1"));
         assertEquals(1, one.received.size());
+    }
+
+    /** A line feed would turn one command into two. */
+    @Test
+    void invalidCommandsAreNotEvenSent() throws Exception {
+        ScriptedServer one = node(1, "OK");
+        for (String command : List.of("FOO", "PUT a", "PUT a 1\nDELETE a")) {
+            assertTrue(execute(command).startsWith("ERR BAD_REQUEST "), command);
+        }
+        assertEquals(List.of(), one.received);
     }
 }

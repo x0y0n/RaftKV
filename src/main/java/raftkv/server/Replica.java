@@ -8,10 +8,8 @@ import java.util.Random;
 import java.util.concurrent.CompletableFuture;
 import raftkv.kv.KvStateMachine;
 import raftkv.protocol.ErrorCode;
-import raftkv.protocol.ProtocolException;
 import raftkv.protocol.Reply;
 import raftkv.protocol.Request;
-import raftkv.protocol.RequestParser;
 import raftkv.raft.LogEntry;
 import raftkv.raft.LogRecord;
 import raftkv.raft.Message;
@@ -48,7 +46,7 @@ public final class Replica {
 
     private final DurabilityGate gate;
     private final RaftNode raft;
-    private final KvStateMachine store = new KvStateMachine();
+    private final KvStateMachine store;
     private long lastApplied;
     private long commands;
 
@@ -59,14 +57,16 @@ public final class Replica {
 
     /**
      * @param cluster the ids of all nodes including this one
+     * @param maxEntries how many keys the store keeps, the same on all nodes
      * @param recovered what was found on disk
      * @param random decides the election timeouts
      */
-    public Replica(int id, List<Integer> cluster, RecoveredLog recovered, Random random, Environment environment,
-            Log eventLog) {
+    public Replica(int id, List<Integer> cluster, int maxEntries, RecoveredLog recovered, Random random,
+            Environment environment, Log eventLog) {
         this.id = id;
         this.environment = environment;
         this.eventLog = eventLog;
+        this.store = new KvStateMachine(maxEntries);
         this.startMillis = environment.monotonicMillis();
         this.gate = new DurabilityGate(environment);
         this.raft = new RaftNode(id, cluster, recovered.term(), recovered.votedFor(), recovered.entries(),
@@ -144,9 +144,6 @@ public final class Replica {
         if (request instanceof Request.Status) {
             return status();
         }
-        if (needsMilestone5(request)) {
-            return new Reply.Error(ErrorCode.BAD_REQUEST, "ttlSeconds and @clientId/seq are not supported yet");
-        }
         if (raft.role() != RaftNode.Role.LEADER) {
             return raft.leaderId() == RaftNode.NO_LEADER
                     ? new Reply.Error(ErrorCode.NO_LEADER, "no leader is known, try again")
@@ -156,15 +153,6 @@ public final class Replica {
             return new Reply.Error(ErrorCode.OVERLOADED, "too many commands are waiting");
         }
         return null;
-    }
-
-    /** Ignoring these options silently would break a promise to the client. */
-    private static boolean needsMilestone5(Request request) {
-        return switch (request) {
-            case Request.Put put -> put.id() != null || put.ttlSeconds() != Request.NO_TTL;
-            case Request.Delete delete -> delete.id() != null;
-            default -> false;
-        };
     }
 
     private Reply status() {
@@ -178,6 +166,8 @@ public final class Replica {
         fields.put("last_index", raft.log().lastIndex());
         fields.put("commit_index", raft.commitIndex());
         fields.put("applied_index", lastApplied);
+        fields.put("evictions", store.evictions());
+        fields.put("expirations", store.expirations());
         fields.put("elections", raft.electionsStarted());
         fields.put("fsyncs", gate.durableBatches());
         fields.put("uptime_seconds", (environment.monotonicMillis() - startMillis) / 1_000);
@@ -194,7 +184,7 @@ public final class Replica {
             if (entry.command().equals(RaftNode.NO_OP)) {
                 continue;
             }
-            Reply reply = store.apply(parse(entry));
+            Reply reply = store.apply(entry.command(), entry.timestamp());
             CompletableFuture<Reply> client = waiting.remove(lastApplied);
             if (client != null) {
                 commands++;
@@ -210,14 +200,6 @@ public final class Replica {
             gate.whenDurable(() -> client.complete(unknown)); // reveals that there is a new term
         }
         waiting.clear();
-    }
-
-    private static Request parse(LogEntry entry) {
-        try {
-            return RequestParser.parse(entry.command());
-        } catch (ProtocolException e) {
-            throw new IllegalStateException("invalid command in log entry " + entry.index(), e);
-        }
     }
 
     // --- information
