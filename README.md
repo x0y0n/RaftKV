@@ -84,7 +84,7 @@ Read all 1000 keys from the new leader. Every value is correct.
 - **Linearizability:** a checker looks only at what the clients saw and searches for an order that explains it.
 - **Real processes:** a test kills the leader while four clients write, restarts it and compares all three nodes.
 - **Broken on purpose:** 48 rules were broken one at a time, for example "a leader answers `GET` from memory". Tests caught every
-  one. Four were missed by the random runs and found only by a directed test, see [DESIGN.md](DESIGN.md#10-test-strategy).
+  one. Four were missed by the random runs and found only by a directed test, see [the full list](docs/fault-injection.md).
 - **Docker Compose is tested in CI only**, on Ubuntu: build, write, kill the leader, check all data, restart the old node.
   See [compose-test.sh](scripts/compose-test.sh). Every push also runs all tests and the demo on Ubuntu and Windows.
 
