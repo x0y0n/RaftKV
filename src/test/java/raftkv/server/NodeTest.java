@@ -3,6 +3,7 @@ package raftkv.server;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Callable;
@@ -12,18 +13,22 @@ import java.util.concurrent.Future;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /** One complete node, used over a real socket. */
 class NodeTest {
 
+    @TempDir
+    Path dir;
+
     private Node node;
     private TestClient client;
 
     @BeforeEach
     void start() throws Exception {
-        node = new Node(new Config(1, "127.0.0.1", 0));
+        node = new Node(new Config(1, "127.0.0.1", 0, dir));
         client = new TestClient(node.clientPort());
     }
 
@@ -55,7 +60,18 @@ class NodeTest {
         client.send("PUT a 1");
         client.send("GET a");
         String status = client.send("STATUS");
-        assertTrue(status.matches("STATUS id=1 keys=1 commands=2 uptime_seconds=\\d+"), status);
+        assertTrue(status.matches("STATUS id=1 keys=1 commands=2 applied_index=2 fsyncs=2 uptime_seconds=\\d+"), status);
+    }
+
+    @Test
+    void dataSurvivesARestart() throws Exception {
+        client.send("PUT a 1");
+        client.send("PUT b \"two\\nlines\"");
+        client.send("DELETE a");
+        stop();
+        start();
+        assertEquals("NOT_FOUND", client.send("GET a"));
+        assertEquals("VALUE \"two\\nlines\"", client.send("GET b"));
     }
 
     @Test

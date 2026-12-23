@@ -89,6 +89,16 @@ class RequestParserTest {
         assertThrows(ProtocolException.class, () -> RequestParser.parse("@" + "c".repeat(65) + "/1 PUT a 1"));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "PUT a 1", "PUT \"a b\" \"x\\ny\" 60", "@c-1/7 PUT a \"\"", "@c-1/7 PUT a 1 5",
+        "GET a", "DELETE a", "@c-1/7 DELETE \"\\\"\"", "STATUS",
+    })
+    void formatAndParseAreInverse(String line) throws Exception {
+        Request request = RequestParser.parse(line);
+        assertEquals(request, RequestParser.parse(request.format()));
+    }
+
     private static void assertTooLarge(String line) {
         ProtocolException e = assertThrows(ProtocolException.class, () -> RequestParser.parse(line));
         assertEquals(ErrorCode.TOO_LARGE, e.code());

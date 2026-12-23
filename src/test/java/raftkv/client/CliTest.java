@@ -10,22 +10,27 @@ import java.io.StringReader;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import raftkv.server.Config;
 import raftkv.server.Node;
 
 class CliTest {
 
     private final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+    @TempDir
+    Path dir;
+
     private Node node;
 
     @BeforeEach
     void start() throws Exception {
-        node = new Node(new Config(1, "127.0.0.1", 0));
+        node = new Node(new Config(1, "127.0.0.1", 0, dir));
     }
 
     @AfterEach

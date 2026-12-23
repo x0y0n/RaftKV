@@ -5,15 +5,19 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import raftkv.server.Config;
 import raftkv.server.Node;
 
 /** Runs the program as a separate process, because the character set depends on real pipes. */
 class MainTest {
 
+    @TempDir
+    Path dir;
+
     @Test
     void pipedInputAndOutputAreUtf8() throws Exception {
-        try (Node node = new Node(new Config(1, "127.0.0.1", 0))) {
+        try (Node node = new Node(new Config(1, "127.0.0.1", 0, dir))) {
             Process cli = new ProcessBuilder(
                             Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                             "-cp", System.getProperty("java.class.path"),

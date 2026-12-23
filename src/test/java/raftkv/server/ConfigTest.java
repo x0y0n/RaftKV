@@ -3,6 +3,7 @@ package raftkv.server;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import java.nio.file.Path;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -16,12 +17,18 @@ class ConfigTest {
 
     @Test
     void parsesAllOptions() {
-        assertEquals(new Config(2, "0.0.0.0", 7002), parse("--id 2 --client-port 7002 --host 0.0.0.0"));
+        assertEquals(new Config(2, "0.0.0.0", 7002, Path.of("some/dir")),
+                parse("--id 2 --client-port 7002 --host 0.0.0.0 --data-dir some/dir"));
     }
 
     @Test
     void isOnlyReachableLocallyByDefault() {
         assertEquals("127.0.0.1", parse("--id 1 --client-port 7001").host());
+    }
+
+    @Test
+    void everyNodeHasItsOwnDataDirectoryByDefault() {
+        assertEquals(Path.of("data", "node-3"), parse("--id 3 --client-port 7003").dataDir());
     }
 
     @ParameterizedTest

@@ -1,6 +1,7 @@
 package raftkv.server;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 
 import java.util.ArrayList;
@@ -18,7 +19,7 @@ class EventLoopTest {
         int eventsPerThread = 1_000;
         int[] counter = {0}; // not thread-safe on purpose: only correct if a single thread changes it
         CountDownLatch handled = new CountDownLatch(threads * eventsPerThread);
-        try (EventLoop<Integer> loop = new EventLoop<>(event -> {
+        try (EventLoop<Integer> loop = new EventLoop<>("test", event -> {
             counter[0] += event;
             handled.countDown();
         }, Throwable::printStackTrace)) {
@@ -38,7 +39,7 @@ class EventLoopTest {
     void keepsTheOrderOfOneThread() throws Exception {
         List<Integer> seen = new ArrayList<>();
         CountDownLatch handled = new CountDownLatch(100);
-        try (EventLoop<Integer> loop = new EventLoop<>(event -> {
+        try (EventLoop<Integer> loop = new EventLoop<>("test", event -> {
             seen.add(event);
             handled.countDown();
         }, Throwable::printStackTrace)) {
@@ -57,7 +58,7 @@ class EventLoopTest {
         RuntimeException failure = new RuntimeException("broken");
         CompletableFuture<Throwable> reported = new CompletableFuture<>();
         List<String> handled = new ArrayList<>();
-        try (EventLoop<String> loop = new EventLoop<>(event -> {
+        try (EventLoop<String> loop = new EventLoop<>("test", event -> {
             handled.add(event);
             throw failure;
         }, reported::complete)) {
@@ -66,6 +67,21 @@ class EventLoopTest {
             assertSame(failure, reported.get(30, TimeUnit.SECONDS));
             assertEquals(List.of("first"), handled);
         }
+    }
+
+    @Test
+    void closeInterruptsTheHandlerAndIsNotAFailure() throws Exception {
+        CompletableFuture<Throwable> reported = new CompletableFuture<>();
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch never = new CountDownLatch(1);
+        EventLoop<String> loop = new EventLoop<>("test", event -> {
+            started.countDown();
+            never.await();
+        }, reported::complete);
+        loop.submit("block");
+        started.await();
+        loop.close(); // returns only after the thread has ended
+        assertFalse(reported.isDone());
     }
 
     private static void submit(EventLoop<Integer> loop, int event) {

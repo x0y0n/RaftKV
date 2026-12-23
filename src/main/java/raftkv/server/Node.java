@@ -3,41 +3,56 @@ package raftkv.server;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.time.Duration;
-import java.util.LinkedHashMap;
-import java.util.Map;
 import java.util.concurrent.CompletableFuture;
-import raftkv.kv.KvStateMachine;
-import raftkv.protocol.ErrorCode;
+import java.util.function.Consumer;
 import raftkv.protocol.Reply;
 import raftkv.protocol.Request;
+import raftkv.storage.LogFile;
+import raftkv.storage.RecoveredLog;
 
-/** One running server: connects the client port, the event loop and the data. */
+/** One running server: connects the client port, the event loop, the log-writer thread and the disk. */
 public final class Node implements AutoCloseable {
 
     private static final int MAX_CONNECTIONS = 1_000;
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(5);
 
+    private sealed interface Event {}
+
     /** A request and the place where the waiting connection thread gets the reply. */
-    private record ClientRequest(Request request, CompletableFuture<Reply> reply) {}
+    private record ClientRequest(Request request, CompletableFuture<Reply> reply) implements Event {}
 
-    private final Config config;
-    private final Log log;
-    private final long startNanos = System.nanoTime();
+    private record BatchDurable(long batch) implements Event {}
 
-    // Only the event loop may touch these two.
-    private final KvStateMachine store = new KvStateMachine();
-    private long commands;
-
-    private final EventLoop<ClientRequest> loop;
+    private final LogFile logFile; // only used by the writer thread after the constructor
+    private final Replica replica; // only used by the event loop after the constructor
+    private final EventLoop<Event> loop;
+    private final EventLoop<Replica.Batch> writer;
     private final ClientServer clientServer;
 
     public Node(Config config) throws IOException {
-        this.config = config;
-        this.log = new Log(config.id());
-        this.loop = new EventLoop<>(this::handle, this::stopProcess);
-        this.clientServer = new ClientServer(
-                new InetSocketAddress(config.host(), config.clientPort()),
-                this::submit, MAX_CONNECTIONS, REQUEST_TIMEOUT, log);
+        this(config, LogFile.open(config.dataDir()), REQUEST_TIMEOUT, stopProcess(config));
+    }
+
+    /** @param onFatal called if the event loop or a disk operation fails. The node must not be used after that. */
+    public Node(Config config, LogFile logFile, Duration requestTimeout, Consumer<Throwable> onFatal)
+            throws IOException {
+        Log log = new Log(config.id());
+        RecoveredLog recovered = logFile.recovered();
+        log.info("log_recovered", "entries", recovered.entries().size(),
+                "truncated_bytes", recovered.truncatedBytes());
+        this.logFile = logFile;
+        this.replica = new Replica(
+                config.id(), recovered.entries(), System::currentTimeMillis, this::startWriting);
+        this.loop = new EventLoop<>("event-loop", this::handle, onFatal);
+        this.writer = new EventLoop<>("log-writer", this::writeToDisk, onFatal);
+        try {
+            this.clientServer = new ClientServer(
+                    new InetSocketAddress(config.host(), config.clientPort()),
+                    this::submit, MAX_CONNECTIONS, requestTimeout, log);
+        } catch (IOException e) {
+            closeInternals();
+            throw e;
+        }
         log.info("node_started", "host", config.host(), "client_port", clientPort());
     }
 
@@ -51,48 +66,45 @@ public final class Node implements AutoCloseable {
         return reply;
     }
 
-    private void handle(ClientRequest event) {
-        event.reply().complete(execute(event.request()));
+    /** Runs on the event loop. */
+    private void handle(Event event) throws InterruptedException {
+        switch (event) {
+            case ClientRequest(Request request, CompletableFuture<Reply> reply) -> replica.request(request, reply);
+            case BatchDurable(long batch) -> replica.batchDurable(batch);
+        }
     }
 
-    private Reply execute(Request request) {
-        if (request instanceof Request.Status) {
-            return status();
-        }
-        if (needsMilestone5(request)) {
-            return new Reply.Error(ErrorCode.BAD_REQUEST, "ttlSeconds and @clientId/seq are not supported yet");
-        }
-        commands++;
-        return store.apply(request);
+    /** Runs on the event loop. Never blocks, because there is at most one batch at a time. */
+    private void startWriting(Replica.Batch batch) throws InterruptedException {
+        writer.submit(batch);
     }
 
-    /** Ignoring these options silently would break a promise to the client. */
-    private static boolean needsMilestone5(Request request) {
-        return switch (request) {
-            case Request.Put put -> put.id() != null || put.ttlSeconds() != Request.NO_TTL;
-            case Request.Delete delete -> delete.id() != null;
-            default -> false;
+    /** Runs on the log-writer thread. An exception ends this thread, so a failed fsync is never retried. */
+    private void writeToDisk(Replica.Batch batch) throws IOException, InterruptedException {
+        logFile.append(batch.records());
+        loop.submit(new BatchDurable(batch.number()));
+    }
+
+    /** Ends the process at once. The state may be half changed, so not even a shutdown hook may use it. */
+    public static Consumer<Throwable> stopProcess(Config config) {
+        return failure -> {
+            try {
+                new Log(config.id()).error("node_failed", failure);
+            } finally {
+                Runtime.getRuntime().halt(1); // also if logging fails, for example without memory
+            }
         };
-    }
-
-    private Reply status() {
-        Map<String, Object> fields = new LinkedHashMap<>();
-        fields.put("id", config.id());
-        fields.put("keys", store.size());
-        fields.put("commands", commands);
-        fields.put("uptime_seconds", Duration.ofNanos(System.nanoTime() - startNanos).toSeconds());
-        return new Reply.Status(fields);
-    }
-
-    /** The state may be half changed, so nobody may use it any more, not even a shutdown hook. */
-    private void stopProcess(Throwable failure) {
-        log.error("node_failed", failure);
-        Runtime.getRuntime().halt(1);
     }
 
     @Override
     public void close() throws IOException {
         clientServer.close();
+        closeInternals();
+    }
+
+    private void closeInternals() throws IOException {
         loop.close();
+        writer.close();
+        logFile.close();
     }
 }

@@ -5,7 +5,7 @@ Status: **approved, being implemented in milestones.** This document describes t
 | Milestone | Content | State |
 |---|---|---|
 | 1 | Protocol, single node in memory | done |
-| 2 | Durable log and recovery | open |
+| 2 | Durable log and recovery | done |
 | 3 | Election | open |
 | 4 | Replication | open |
 | 5 | LRU, TTL, exactly-once writes | open |
@@ -313,8 +313,10 @@ safe because the bytes are identical.
 
 Known limit: damage to the *last* frame after it was synced looks the same as a torn write and is truncated.
 
-A file lock prevents two processes from using the same data directory. After creating the file, the directory
-is synced too. Windows does not support that, so there it is skipped.
+A valid frame with impossible content (a gap in the indexes or an unknown record type) also refuses to start.
+
+A file lock prevents two processes from using the same data directory. At every start, the directory
+is synced too, so that a new file cannot disappear after a power failure. Windows does not support that, so there it is skipped.
 
 ## 7. State machine
 
