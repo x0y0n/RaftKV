@@ -30,9 +30,20 @@ jobs:
       - name: Build and test
         shell: bash
         run: ./gradlew clean build
+      - name: Run the demo
+        shell: bash
+        run: ./gradlew -q demo
       - name: Upload test reports
         if: failure()
         uses: actions/upload-artifact@v7
         with:
           name: test-reports-${{ matrix.os }}
           path: build/reports/tests
+
+  compose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Start three nodes with Docker Compose, kill the leader and check all data
+        run: scripts/compose-test.sh

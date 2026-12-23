@@ -1,0 +1,26 @@
+# Three nodes. Clients on this computer reach them on ports 7001 to 7003, other computers cannot.
+x-node: &node
+  build: .
+  image: raftkv
+
+services:
+  node1:
+    <<: *node
+    command: server --id 1 --host 0.0.0.0 --client-port 7000 --data-dir /data --nodes 1=node1:8000,2=node2:8000,3=node3:8000
+    ports: ["127.0.0.1:7001:7000"]
+    volumes: ["data1:/data"]
+  node2:
+    <<: *node
+    command: server --id 2 --host 0.0.0.0 --client-port 7000 --data-dir /data --nodes 1=node1:8000,2=node2:8000,3=node3:8000
+    ports: ["127.0.0.1:7002:7000"]
+    volumes: ["data2:/data"]
+  node3:
+    <<: *node
+    command: server --id 3 --host 0.0.0.0 --client-port 7000 --data-dir /data --nodes 1=node1:8000,2=node2:8000,3=node3:8000
+    ports: ["127.0.0.1:7003:7000"]
+    volumes: ["data3:/data"]
+
+volumes:
+  data1:
+  data2:
+  data3:

@@ -1,6 +1,6 @@
 # RaftKV: Design
 
-Status: **approved, being implemented in milestones.** This document describes the target.
+Status: **all milestones are done.** This document describes the current state and its reasons.
 
 | Milestone | Content | State |
 |---|---|---|
@@ -10,9 +10,10 @@ Status: **approved, being implemented in milestones.** This document describes t
 | 4 | Replication | done |
 | 5 | LRU, TTL, exactly-once writes | done |
 | 6 | Failure tests | done |
-| 7 | Docker, benchmark, README | open |
+| 7 | Docker, demo, benchmark, final review | done |
 
-GitHub Actions runs `./gradlew clean build` on Ubuntu and Windows for every push to `main`.
+For every push to `main`, GitHub Actions runs `./gradlew clean build` and the demo on Ubuntu and Windows, and the test of
+Docker Compose on Ubuntu.
 
 ## 1. Purpose
 
@@ -167,7 +168,8 @@ STATUS
 
 **Tokens** are separated by spaces and are either
 - bare: no spaces, control characters, `"` or `\`, or
-- quoted: `"hello world"`, with the escapes `\"`, `\\`, `\n`, `\r`. Any other escape is an error.
+- quoted: `"hello world"`, with the escapes `\"`, `\\`, `\n`, `\r`. Any other escape
+  and a real line feed are errors.
   Quotes also allow an empty value: `""`.
 
 **Limits**
@@ -251,6 +253,10 @@ Defaults: election timeout random in 500 to 1000 ms, heartbeat every 100 ms. The
 Each node opens one TCP connection to every other node and only sends on it. Replies are separate messages on the other
 connection, so nobody waits for an answer. If a connection fails, queued messages are dropped and the next message
 tries to connect again. Messages from ids that are not in `--nodes` are rejected.
+
+**A closed connection is noticed at once.** Otherwise the first message to a restarted node would vanish in the old
+connection. Between two followers, that is usually a `RequestVote`. Before this was fixed, 10 of 20 measured failovers
+needed a second election, afterwards 0 of 20.
 
 ### Replication
 
@@ -448,7 +454,7 @@ elections started, commands handled, fsync count, uptime.
 | Unit | Parser, WAL (cut the last frame at **every** byte position, flip bits), Raft rules, state machine, cache, client |
 | Simulation | Real `Replica` and `LogFile` code on a simulated network, disk and clock, in one thread |
 | Process | Three real JVMs, kill the leader during writes, restart it |
-| Docker | Demo script against Compose |
+| Docker | `scripts/compose-test.sh`, only in GitHub Actions: build, write, kill the leader, check all data, restart the old node, then all containers |
 
 **Simulation.** All events are in a queue ordered by virtual time, and one seeded random generator decides
 everything. Same seed, same run. Faults: loss, delay, duplication, reordering, partitions, slow fsyncs, crashes and
@@ -549,6 +555,16 @@ compares the three log files and the state that follows from each. The memory of
   with a single node finds that.
 - Some client rules are found only by `KvClientTest`: a wrong "not executed" after `UNKNOWN_OUTCOME`, and reusing a connection
   after a missing reply (the simulator has no connections).
+
+In milestone 7, all 44 rule breaks of milestones 4 to 6 were repeated with the same result, plus 4 new ones. The final review
+also found three bugs that no test had noticed. Each has a test now:
+
+- A node accepted messages before it was completely constructed. An early message could end the process.
+- The first message to a restarted node got lost (section 5, connections between nodes).
+- `KvClient` accepted a real line feed inside quotes. The rest of the text was then sent as a second command.
+
+**A leader without a majority never answers a GET.** `ReplicaTest.aLeaderWithoutAMajorityNeverAnswersAGet` checks this for one
+node step by step, and `ReplicationTest.anOldLeaderInAPartitionDoesNotAnswerWithStaleData` with a newer leader on the other side.
 
 **No sleeps for synchronisation.** Process tests poll a condition with a deadline.
 

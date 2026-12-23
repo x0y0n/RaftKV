@@ -44,3 +44,14 @@ tasks.named('test') {
         exceptionFormat = 'full'
     }
 }
+
+// Both start three nodes as separate Java processes and delete their files at the end.
+[demo: 'Kills the leader and shows that no data is lost.',
+ benchmark: 'Measures throughput, latency and failover time. Takes about 4 minutes.'].each { name, text ->
+    tasks.register(name, JavaExec) {
+        group = 'application'
+        description = text
+        classpath = sourceSets.test.runtimeClasspath
+        mainClass = "raftkv.local.${name.capitalize()}"
+    }
+}
