@@ -21,6 +21,7 @@ final class TcpServer implements AutoCloseable {
     private final ConnectionHandler serve;
     private final ConnectionHandler refuse;
     private final Log log;
+    private final Thread acceptor;
 
     /**
      * @param serve handles a connection until it ends. The socket is closed afterwards.
@@ -39,7 +40,7 @@ final class TcpServer implements AutoCloseable {
             throw new IOException("cannot listen on " + address + ": " + e.getMessage(), e);
         }
         // Not a daemon thread: it keeps the process alive.
-        Thread.ofPlatform().name(name).start(this::acceptLoop);
+        acceptor = Thread.ofPlatform().name(name).start(this::acceptLoop);
     }
 
     int port() {
@@ -84,10 +85,17 @@ final class TcpServer implements AutoCloseable {
         }
     }
 
+    /** Returns after the port is free again, so that a new server can use it immediately. */
     @Override
     public void close() throws IOException {
         serverSocket.close();
         closeConnections();
+        try {
+            // The system keeps the port in use until the thread that waits in accept() has ended.
+            acceptor.join();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     private void closeConnections() {
