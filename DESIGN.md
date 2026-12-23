@@ -10,7 +10,9 @@ Status: **approved, being implemented in milestones.** This document describes t
 | 4 | Replication | open |
 | 5 | LRU, TTL, exactly-once writes | open |
 | 6 | Failure tests | open |
-| 7 | Docker, CI, benchmark, README | open |
+| 7 | Docker, benchmark, README | open |
+
+GitHub Actions runs `./gradlew clean build` on Ubuntu and Windows for every push to `main`.
 
 Until milestone 5, a node refuses `ttlSeconds` and `@clientId/seq` with an error instead of ignoring them.
 
