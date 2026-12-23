@@ -9,7 +9,7 @@ Status: **approved, being implemented in milestones.** This document describes t
 | 3 | Election | done |
 | 4 | Replication | done |
 | 5 | LRU, TTL, exactly-once writes | done |
-| 6 | Failure tests | open |
+| 6 | Failure tests | done |
 | 7 | Docker, benchmark, README | open |
 
 GitHub Actions runs `./gradlew clean build` on Ubuntu and Windows for every push to `main`.
@@ -421,6 +421,11 @@ If the time is over, it reports `NO_LEADER` only if no attempt could have been e
 Without the same seq, repeating would not be harmless: client A sends `PUT x 1` and loses the connection, B writes `PUT x 2`,
 then the repeated `PUT x 1` of A destroys the value of B.
 
+All these decisions are in `ClientSession`, which has no sockets, threads or clock. `KvClient` adds the sockets. The
+simulated clients of the tests use the same `ClientSession`, so the simulator tests the real retry logic and not a copy.
+After an attempt without a reply, `KvClient` always opens a new connection. Otherwise a late reply could be taken for the
+reply to the next command.
+
 A repeated GET has no seq. It changes no data and returns the current value, which is a correct answer at that moment.
 
 If a user interrupts the CLI and types the write again, that is a new process with a new clientId, so it is a new write.
@@ -509,11 +514,41 @@ Checked after every step:
 Checked at the end, after the network heals:
 6. All nodes converge to the same state
 7. Every acknowledged write is in the log and was applied exactly once
-8. Linearizability: if A was answered before B was sent, A is before B in the log, and all results
-   match `ReferenceModel`, a second and very simple implementation, replaying that order
+8. If A was answered before B was sent, A is before B in the log, and all results match `ReferenceModel`, a second and
+   very simple implementation, replaying that order
+9. No command that was reported as "not executed" is in the committed log
 
-**Do the tests find bugs?** In milestone 6 we break rules on purpose (commit rule, vote persistence, fsync order,
-truncation) and check that the suite fails for each one. The results go into the README.
+**Linearizability without looking at the servers.** Check 8 trusts the log. `LinearizabilityTest` does not: five clients use
+the same three keys during all faults, and `LinearizabilityChecker` sees only command, start, end and reply. It goes through
+the starts and ends in the order of time and keeps every state (value, open operations already executed) that is still
+possible. When an operation ends, only the states remain in which it was executed with that reply. No state left means that
+no order explains what the clients saw.
+
+- An operation with an unknown outcome never ends for the checker: it may be executed at any later time or never.
+- An operation reported as "not executed" is left out. If somebody reads its value, the history is wrong.
+- Each key is checked alone. This is only correct without TTL and eviction, so these runs use neither. The checker refuses
+  commands with a TTL. TTL and eviction are covered by checks 4 and 8.
+
+The checker is tested itself: hand-written wrong histories (stale read, lost write, write executed twice, new value and then
+the old one again, value from nowhere) and correct ones, and 20,000 small random histories compared with trying every order.
+It also catches a simulated leader that answers GET from its memory, which is the reason why reads go through the log.
+
+**Three real processes.** `ClusterProcessTest` starts three JVMs, kills the leader while four clients write, starts it again
+while they still write, and reads every acknowledged write. The commands on the shared keys go through the same
+checker. Then all nodes must report the same term, leader, number of keys and applied index. At the end the test stops them and
+compares the three log files and the state that follows from each. The memory of the running processes is compared only through
+`STATUS`.
+
+**Do the tests find bugs?** We break rules on purpose and check that a test fails. What we learned in milestone 6:
+
+- `ClusterProcessTest` finds a leader that answers before it writes and a node that never reconnects. It does **not** find a
+  leader that answers without waiting for the majority, because the kill would have to hit the short time before the entry
+  reaches another node.
+  The simulation finds that.
+- It also does not notice if a restarted node forgets its own entries, because the other two send them again. `ProcessTest`
+  with a single node finds that.
+- Some client rules are found only by `KvClientTest`: a wrong "not executed" after `UNKNOWN_OUTCOME`, and reusing a connection
+  after a missing reply (the simulator has no connections).
 
 **No sleeps for synchronisation.** Process tests poll a condition with a deadline.
 
@@ -521,10 +556,10 @@ truncation) and check that the suite fails for each one. The results go into the
 
 | Test | Proves | Does not prove |
 |---|---|---|
-| `ProcessTest`: kill a real process during writes | A reply is sent only after the data was handed to the operating system. A restart reads it back. | That fsync is called or works. The cache of the operating system survives the kill, so this test would also pass without fsync. |
+| `ProcessTest`, `ClusterProcessTest`: kill a real process during writes | A reply is sent only after the data was handed to the operating system. A restart reads it back. | That fsync is called or works. The cache of the operating system survives the kill, so this test would also pass without fsync. |
 | `LogFileTest` with `FaultyChannel` | `append` calls fsync after the write and before it returns | That replies wait for `append` |
 | `ReplicaTest`, `NodeDiskFailureTest` | Replies, votes and new terms wait for the report of the log writer. After a failed fsync there is no reply and no retry. | What a crash leaves on the disk |
-| `AcknowledgedWriteTest`, `RandomElectionTest` with `SimDisk` | If fsync keeps its promise, no acknowledged write and no vote is lost in a power failure, also with torn writes | That a real disk keeps this promise |
+| `AcknowledgedWriteTest`, `RandomElectionTest`, `LinearizabilityTest` with `SimDisk` | If fsync keeps its promise, no acknowledged write and no vote is lost in a power failure, also with torn writes | That a real disk keeps this promise |
 | None | | That the operating system and the disk really store data on fsync. This would need real power failures and is **not tested**. |
 
 ## 11. Limitations

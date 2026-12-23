@@ -100,6 +100,8 @@ final class Simulation {
     double powerLossDuringWriteRate;
     /** The disk reports "durable" before the fsync. This is a bug that the checks must find. */
     boolean lyingDisk;
+    /** The leader answers GET from its memory without using the log. This is a bug that the checks must find. */
+    boolean readsWithoutLog;
     int maxEntries = 10_000;
     /** How fast the time of day runs. The nodes only see it in the log, so this is the same as a shorter TTL. */
     int clockSpeed = 1;
@@ -422,6 +424,13 @@ final class Simulation {
     CompletableFuture<Reply> request(int to, String line) {
         Machine machine = machines.get(to);
         CompletableFuture<Reply> reply = new CompletableFuture<>();
+        if (readsWithoutLog && machine.isLeader() && line.startsWith("GET ")) {
+            reply.complete(machine.replica.store().snapshot().entries().stream()
+                    .filter(entry -> line.equals("GET " + entry.key()))
+                    .<Reply>map(entry -> new Reply.Value(entry.value()))
+                    .findFirst().orElse(new Reply.NotFound()));
+            return reply;
+        }
         call(machine, machine.restarts, () -> {
             try {
                 machine.replica.request(RequestParser.parse(line), reply);
@@ -433,6 +442,17 @@ final class Simulation {
     }
 
     // --- random faults
+
+    /** All kinds of faults together: loss, duplicates, delay, wrong order, partitions and both kinds of crashes. */
+    void addAllFaults(long until) {
+        lossRate = 0.05;
+        duplicateRate = 0.1;
+        maxNetworkDelay = 40;
+        veryLateRate = 0.02;
+        maxFsyncDelay = 20;
+        powerLossDuringWriteRate = 0.003;
+        scheduleRandomFaults(until);
+    }
 
     /** Lets random faults happen until the given time. Every machine that goes down also comes back. */
     void scheduleRandomFaults(long until) {

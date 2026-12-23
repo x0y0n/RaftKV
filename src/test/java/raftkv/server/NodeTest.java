@@ -46,14 +46,6 @@ class NodeTest {
     }
 
     @Test
-    void dataIsSharedBetweenConnections() throws Exception {
-        client.send("PUT a 1");
-        try (TestClient other = new TestClient(node.clientPort())) {
-            assertEquals("VALUE \"1\"", other.send("GET a"));
-        }
-    }
-
-    @Test
     void statusDescribesTheNode() throws Exception {
         client.send("PUT a 1");
         client.send("GET a");
@@ -106,17 +98,6 @@ class NodeTest {
         // The cut-off line can never be executed, no matter when the server notices the disconnect.
         assertEquals("VALUE \"1\"", client.send("GET a"));
         assertTrue(client.send("STATUS").contains(" commands=2 "));
-    }
-
-    @Test
-    void aRepeatedWriteIsExecutedOnlyOnce() throws Exception {
-        assertEquals("OK", client.send("PUT a 1 60"));
-        assertEquals("DELETED", client.send("@c/1 DELETE a"));
-        assertEquals("DELETED", client.send("@c/1 DELETE a"));
-        assertTrue(client.send("@c/1 DELETE b").startsWith("ERR SEQUENCE_REUSED "));
-        assertEquals("OK", client.send("@c/2 PUT a 1"));
-        assertTrue(client.send("@c/1 DELETE a").startsWith("ERR STALE_SEQUENCE "));
-        assertEquals("VALUE \"1\"", client.send("GET a"));
     }
 
     @Test

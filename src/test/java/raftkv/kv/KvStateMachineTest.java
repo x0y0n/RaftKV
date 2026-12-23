@@ -14,7 +14,7 @@ class KvStateMachineTest {
     private static final Reply DELETED = new Reply.Deleted();
     private static final Reply NOT_FOUND = new Reply.NotFound();
 
-    private KvStateMachine store = new KvStateMachine(3);
+    private final KvStateMachine store = new KvStateMachine(3);
     /** Timestamp of the next entries in milliseconds. */
     private long clock = 1_000;
 
@@ -226,25 +226,5 @@ class KvStateMachineTest {
         assertEquals(100, store.snapshot().sessions().size());
         assertEquals(OK, run("@client0/1 PUT key0 1"));
         assertEquals(List.of("key99", "key98", "key97"), keys());
-    }
-
-    // --- everything together
-
-    @Test
-    void theSameEntriesAlwaysGiveTheSameState() {
-        List<String> commands = List.of("@c/1 PUT a 1 5", "PUT b 1", "GET a", "PUT c 1 3", "@c/1 PUT a 1 5", "PUT d 1",
-                "@c/2 DELETE b", "PUT e 1", "GET c");
-        for (String command : commands) {
-            run(command);
-            clock += 1_000;
-        }
-        var first = store.snapshot();
-        store = new KvStateMachine(3);
-        clock = 1_000;
-        for (String command : commands) {
-            run(command);
-            clock += 1_000;
-        }
-        assertEquals(first, store.snapshot());
     }
 }

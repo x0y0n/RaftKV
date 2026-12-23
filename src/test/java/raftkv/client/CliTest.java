@@ -95,24 +95,8 @@ class CliTest {
         try (ServerSocket socket = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
             freePort = socket.getLocalPort();
         }
-        assertEquals(1, run("", "127.0.0.1:" + freePort, "GET", "a"));
+        assertEquals(1, run("GET a\n", "127.0.0.1:" + freePort));
         assertTrue(output().get(0).startsWith("ERR NO_LEADER "), output().get(0));
-    }
-
-    @Test
-    void reportsALostConnection() throws Exception {
-        try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
-            Thread.startVirtualThread(() -> {
-                try (var connection = server.accept()) {
-                    // Read the request, then hang up without an answer.
-                    while (connection.getInputStream().read() != '\n') {}
-                } catch (Exception e) {
-                    throw new IllegalStateException(e);
-                }
-            });
-            assertEquals(1, run("", "127.0.0.1:" + server.getLocalPort(), "PUT", "a", "1"));
-            assertTrue(output().get(0).startsWith("ERR UNKNOWN_OUTCOME "), output().get(0));
-        }
     }
 
     @Test

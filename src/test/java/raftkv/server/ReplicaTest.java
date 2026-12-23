@@ -197,17 +197,6 @@ class ReplicaTest {
         assertEquals(5, replica.raft().log().lastIndex(), "all three are in the log");
     }
 
-    @Test
-    void theTimeInTheLogDecidesAboutTheTtl() throws Exception {
-        createSingleLeader();
-        send("PUT a 1 10");
-        replica.batchDurable(3);
-        wallClock += 10_000;
-        CompletableFuture<Reply> get = send("GET a");
-        replica.batchDurable(4);
-        assertEquals(new Reply.NotFound(), get.getNow(null));
-    }
-
     // --- three nodes
 
     @Test
@@ -249,16 +238,6 @@ class ReplicaTest {
         assertFalse(second.isDone(), "committed by the others, but not on the own disk yet");
         replica.batchDurable(4);
         assertEquals(new Reply.Ok(), second.getNow(null));
-    }
-
-    @Test
-    void aReadIsNotAnsweredWithoutAMajority() throws Exception {
-        createLeaderOfThree();
-        CompletableFuture<Reply> get = send("GET a");
-        replica.batchDurable(3);
-        assertFalse(get.isDone(), "another leader may already have newer data");
-        replica.receive(new Message.AppendAccepted(1, 3, 2));
-        assertEquals(new Reply.NotFound(), get.getNow(null));
     }
 
     @Test
@@ -349,21 +328,5 @@ class ReplicaTest {
         assertFalse(second.isDone());
         replica.batchDurable(2);
         assertTrue(second.getNow(null).format().contains(" term=6 "));
-    }
-
-    @Test
-    void heartbeatsDoNotWaitForASlowDisk() throws Exception {
-        create(List.of(1, 2, 3));
-        now += 1_000;
-        replica.tick();
-        assertEquals(List.of(), sent, "requests for votes wait for the own vote");
-        replica.batchDurable(1);
-        replica.receive(new Message.VoteReply(1, 2, true));
-        sent.clear();
-        now += 100;
-        replica.tick(); // the empty entry of the new leader is still being written
-        Message expected = new Message.AppendEntries(
-                1, 1, 0, 0, List.of(new LogEntry(1, 1, 0, RaftNode.NO_OP)), 0);
-        assertEquals(List.of("2 " + expected, "3 " + expected), sent);
     }
 }

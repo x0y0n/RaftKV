@@ -4,24 +4,38 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Random;
-import raftkv.protocol.ErrorCode;
+import raftkv.client.ClientSession;
 import raftkv.protocol.Reply;
 import raftkv.raft.LogEntry;
 import raftkv.raft.RaftLog;
 
 /**
- * Simulated clients and a record of what they saw. Like the real client, each has a random id and one command at a
- * time, and repeats a command without a clear answer with the same number, also at another node.
+ * Simulated clients and a record of what they saw. {@link ClientSession}, the class of the real client, makes all their
+ * decisions. This class only carries them out on the simulated network.
  */
 final class History {
+
+    /** What the clients send. */
+    enum Commands {
+        /** Everything, also TTLs and wrong sequence numbers. */
+        ALL(8),
+        /** Few keys without TTL, as {@link raftkv.check.LinearizabilityChecker} needs it. */
+        WITHOUT_TTL(3);
+
+        private final int keys;
+
+        Commands(int keys) {
+            this.keys = keys;
+        }
+    }
 
     /** One command from the first attempt to the end. */
     static final class Operation {
         final String line;
         final long start;
-        long end = Long.MAX_VALUE; // never, as long as there is no result
-        Reply result; // null if the outcome is unknown
-        LogEntry answeredBy; // the attempt that gave the result
+        long end;
+        String reply; // null while the client is still trying
+        LogEntry answeredBy; // the attempt that gave the reply
         final List<LogEntry> attempts = new ArrayList<>(); // only those that a leader accepted
 
         Operation(String line, long start) {
@@ -29,35 +43,44 @@ final class History {
             this.start = start;
         }
 
+        boolean isAnswered() {
+            return reply != null && !reply.startsWith("ERR UNKNOWN_OUTCOME ") && !isRefused();
+        }
+
+        /** The client was told that the command was not executed. */
+        boolean isRefused() {
+            return reply != null && reply.startsWith("ERR NO_LEADER ");
+        }
+
         @Override
         public String toString() {
-            return line + " [" + start + "-" + end + "] " + result + " " + attempts;
+            return line + " [" + start + "-" + end + "] " + reply + " " + attempts;
         }
     }
 
     private static final class Client {
         String id;
-        long seq;
-        int target;
+        ClientSession session;
+        long lastSeq;
     }
-
-    private static final int KEYS = 8;
-    private static final int ATTEMPT_TIMEOUT = 1_000;
-    private static final int GIVE_UP_AFTER = 8_000;
 
     private final Simulation simulation;
     private final Random random;
+    private final Commands commands;
+    private final long timeoutMillis;
     private final long until;
     final List<Operation> operations = new ArrayList<>();
     private int clientCount;
 
-    History(Simulation simulation, int clients, long until) {
+    /** @param timeoutMillis how long a client tries before it gives up */
+    History(Simulation simulation, int clients, Commands commands, long timeoutMillis, long until) {
         this.simulation = simulation;
         this.random = simulation.random;
+        this.commands = commands;
+        this.timeoutMillis = timeoutMillis;
         this.until = until;
         for (int i = 0; i < clients; i++) {
             Client client = new Client();
-            client.target = randomNode();
             startNewProcess(client);
             nextOperation(client);
         }
@@ -65,7 +88,9 @@ final class History {
 
     private void startNewProcess(Client client) {
         client.id = "c" + ++clientCount;
-        client.seq = 0;
+        client.session = new ClientSession(
+                List.copyOf(simulation.machines.keySet()), client.id, timeoutMillis, random);
+        client.lastSeq = 0;
     }
 
     private void nextOperation(Client client) {
@@ -74,7 +99,16 @@ final class History {
                 if (random.nextInt(100) == 0) {
                     startNewProcess(client);
                 }
-                Operation operation = new Operation(randomCommand(client), simulation.now());
+                String command = randomCommand(client);
+                String invalid = client.session.begin(command, simulation.now());
+                if (invalid != null) {
+                    throw new IllegalStateException(invalid);
+                }
+                String line = client.session.line();
+                if (!line.equals(command)) {
+                    client.lastSeq++; // the session added a number
+                }
+                Operation operation = new Operation(line, simulation.now());
                 operations.add(operation);
                 attempt(client, operation);
             }
@@ -82,36 +116,34 @@ final class History {
     }
 
     private String randomCommand(Client client) {
-        String key = "k" + random.nextInt(KEYS);
+        String key = "k" + random.nextInt(commands.keys);
         String put = "PUT " + key + " v" + operations.size(); // every value is unique
-        return switch (random.nextInt(20)) {
-            case 0, 1, 2, 3, 4 -> nextId(client) + put;
-            case 5, 6, 7, 8 -> nextId(client) + put + " " + (1 + random.nextInt(4));
-            case 9, 10, 11 -> nextId(client) + "DELETE " + key;
-            case 12 -> client.seq > 1 ? "@" + client.id + "/" + (client.seq - 1) + " " + put : "GET " + key; // wrong
-            case 13 -> client.seq > 0 ? "@" + client.id + "/" + client.seq + " " + put : "GET " + key; // wrong
-            default -> "GET " + key;
-        };
-    }
-
-    private static String nextId(Client client) {
-        return "@" + client.id + "/" + ++client.seq + " ";
+        int choice = random.nextInt(20);
+        if (commands == Commands.ALL) {
+            if (choice < 4) {
+                return put + " " + (1 + random.nextInt(4));
+            }
+            if (choice == 4 && client.lastSeq > 1) {
+                return "@" + client.id + "/" + (client.lastSeq - 1) + " " + put; // an old number
+            }
+            if (choice == 5 && client.lastSeq > 0) {
+                return "@" + client.id + "/" + client.lastSeq + " " + put; // a number for a second command
+            }
+        }
+        return choice < 10 ? put : choice < 13 ? "DELETE " + key : "GET " + key;
     }
 
     private void attempt(Client client, Operation operation) {
-        if (simulation.now() - operation.start > GIVE_UP_AFTER) {
-            nextOperation(client);
-            return;
-        }
-        Simulation.Machine machine = simulation.machines.get(client.target);
+        int target = client.session.target();
+        Simulation.Machine machine = simulation.machines.get(target);
         if (machine.replica == null) {
-            tryLater(client, operation); // connection refused
+            afterAttempt(client, operation, null, client.session.onUnreachable(simulation.now()));
             return;
         }
         RaftLog log = machine.raft().log();
         long lastIndex = log.lastIndex();
         boolean[] finished = {false};
-        var future = simulation.request(client.target, operation.line);
+        var future = simulation.request(target, client.session.line());
         LogEntry entry = machine.replica != null && log.lastIndex() > lastIndex ? log.get(log.lastIndex()) : null;
         if (entry != null) {
             operation.attempts.add(entry);
@@ -119,47 +151,48 @@ final class History {
         future.thenAccept(reply -> {
             if (!finished[0]) {
                 finished[0] = true;
-                handle(client, operation, entry, reply);
+                afterAttempt(client, operation, entry, client.session.onReply(reply.format(), simulation.now()));
             }
         });
-        simulation.schedule(ATTEMPT_TIMEOUT, () -> {
+        // Without a reply, the client waits until its timeout, also if the node has crashed.
+        simulation.schedule(client.session.attemptTimeoutMillis(), () -> {
             if (!finished[0]) {
-                finished[0] = true; // also covers a crash of the node
-                tryLater(client, operation);
+                finished[0] = true;
+                afterAttempt(client, operation, entry, client.session.onNoReply(simulation.now()));
             }
         });
     }
 
-    private void handle(Client client, Operation operation, LogEntry entry, Reply reply) {
-        if (reply instanceof Reply.Redirect(int leader)) {
-            client.target = leader;
-            simulation.schedule(1, () -> attempt(client, operation));
-        } else if (reply instanceof Reply.Error error
-                && error.code() != ErrorCode.STALE_SEQUENCE && error.code() != ErrorCode.SEQUENCE_REUSED) {
-            tryLater(client, operation);
-        } else {
-            operation.end = simulation.now();
-            operation.result = reply;
-            operation.answeredBy = entry;
-            nextOperation(client);
+    private void afterAttempt(Client client, Operation operation, LogEntry entry, String finalReply) {
+        if (finalReply == null) {
+            simulation.schedule(client.session.pauseMillis(), () -> attempt(client, operation));
+            return;
         }
+        operation.end = simulation.now();
+        operation.reply = finalReply;
+        operation.answeredBy = entry;
+        nextOperation(client);
     }
 
-    private void tryLater(Client client, Operation operation) {
-        client.target = randomNode();
-        simulation.schedule(20 + random.nextInt(100), () -> attempt(client, operation));
-    }
-
-    private int randomNode() {
-        return 1 + random.nextInt(simulation.machines.size());
+    /** The history as the clients saw it, for the checker that knows nothing about the log. */
+    List<raftkv.check.Operation> seenByClients() {
+        return operations.stream()
+                .map(operation -> new raftkv.check.Operation(
+                        operation.line, operation.start, operation.end, operation.reply))
+                .toList();
     }
 
     long acknowledged() {
-        return operations.stream().filter(operation -> operation.result != null).count();
+        return operations.stream().filter(Operation::isAnswered).count();
     }
 
-    long refused() {
-        return operations.stream().filter(operation -> operation.result instanceof Reply.Error).count();
+    long unknown() {
+        return operations.stream().filter(operation -> !operation.isAnswered() && !operation.isRefused()).count();
+    }
+
+    long wrongNumbers() {
+        return operations.stream().filter(operation -> operation.isAnswered() && operation.reply.startsWith("ERR "))
+                .count();
     }
 
     /** Writes that are in the log more than once. */
@@ -193,7 +226,10 @@ final class History {
 
         List<Operation> answered = new ArrayList<>();
         for (Operation operation : operations) {
-            if (operation.result == null) {
+            if (operation.isRefused() && operation.attempts.stream().anyMatch(entry -> isIn(committed, entry))) {
+                problems.add("reported as not executed, but executed: " + operation);
+            }
+            if (!operation.isAnswered()) {
                 continue;
             }
             if (!isIn(committed, operation.answeredBy)) {
@@ -202,7 +238,7 @@ final class History {
             }
             answered.add(operation);
             Reply reply = expected.get((int) operation.answeredBy.index() - 1);
-            if (!sameReply(operation.result, reply)) {
+            if (!sameReply(operation.reply, reply.format())) {
                 problems.add("wrong result, expected " + reply + ": " + operation);
             }
         }
@@ -223,9 +259,8 @@ final class History {
         return problems;
     }
 
-    /** The text of an error is only for humans. */
-    private static boolean sameReply(Reply actual, Reply expected) {
-        return actual instanceof Reply.Error a && expected instanceof Reply.Error b
-                ? a.code() == b.code() : actual.equals(expected);
+    /** The text of an error is only for humans, so only {@code ERR CODE} must be the same. */
+    private static boolean sameReply(String actual, String expected) {
+        return actual.startsWith("ERR ") ? actual.split(" ")[1].equals(expected.split(" ")[1]) : actual.equals(expected);
     }
 }

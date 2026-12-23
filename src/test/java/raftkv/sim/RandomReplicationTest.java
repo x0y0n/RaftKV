@@ -7,6 +7,7 @@ import java.util.stream.LongStream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
+import raftkv.client.Cli;
 import raftkv.raft.LogEntry;
 
 /**
@@ -27,18 +28,13 @@ class RandomReplicationTest {
     static Run run(long seed, boolean lyingDisk) {
         Simulation simulation = new Simulation(seed, seed % 2 == 0 ? 5 : 3);
         simulation.lyingDisk = lyingDisk;
-        simulation.lossRate = 0.05;
-        simulation.duplicateRate = 0.1;
-        simulation.maxNetworkDelay = 40;
-        simulation.veryLateRate = 0.02;
-        simulation.maxFsyncDelay = 20;
-        simulation.powerLossDuringWriteRate = 0.003;
         simulation.maxEntries = 5;
         simulation.clockSpeed = 5; // otherwise most keys are evicted before they expire
         simulation.startAll();
         scheduleClockJumps(simulation);
-        simulation.scheduleRandomFaults(FAULTY_MILLIS);
-        History history = new History(simulation, 4, FAULTY_MILLIS + 5_000);
+        simulation.addAllFaults(FAULTY_MILLIS);
+        History history = new History(
+                simulation, 4, History.Commands.ALL, Cli.TIMEOUT.toMillis(), FAULTY_MILLIS + 5_000);
         simulation.runFor(FAULTY_MILLIS);
         simulation.stopFaults();
         simulation.runFor(10_000);
@@ -77,7 +73,7 @@ class RandomReplicationTest {
     @Test
     void theRunsReallyContainTheInterestingCases() {
         long acknowledged = 0;
-        long refused = 0;
+        long wrongNumbers = 0;
         long repeatedInLog = 0;
         long evictions = 0;
         long expirations = 0;
@@ -90,7 +86,7 @@ class RandomReplicationTest {
         for (long seed = 1; seed <= 20; seed++) {
             Run run = run(seed, false);
             acknowledged += run.history().acknowledged();
-            refused += run.history().refused();
+            wrongNumbers += run.history().wrongNumbers();
             List<LogEntry> committed = run.simulation().committedEntries();
             repeatedInLog += run.history().repeatedInLog(committed);
             evictions += run.simulation().machines.get(1).replica.store().evictions();
@@ -111,7 +107,7 @@ class RandomReplicationTest {
             }
         }
         assertTrue(acknowledged > 5_000, "acknowledged commands: " + acknowledged);
-        assertTrue(refused > 100, "commands with a wrong number: " + refused);
+        assertTrue(wrongNumbers > 100, "commands with a wrong number: " + wrongNumbers);
         assertTrue(repeatedInLog > 50, "writes that are in the log twice: " + repeatedInLog);
         assertTrue(evictions > 500, "evictions: " + evictions);
         assertTrue(expirations > 500, "expirations: " + expirations);

@@ -9,11 +9,11 @@ import java.util.concurrent.ThreadLocalRandom;
 import raftkv.protocol.Address;
 
 /** Finds ports for nodes that must know each other's port before they start. */
-final class TestPorts {
+public final class TestPorts {
 
     private TestPorts() {}
 
-    static SortedMap<Integer, Address> cluster(int nodes) {
+    public static SortedMap<Integer, Address> cluster(int nodes) {
         SortedMap<Integer, Address> addresses = new TreeMap<>();
         while (addresses.size() < nodes) {
             // Below the range that systems use for outgoing connections, so nobody takes the port in between.

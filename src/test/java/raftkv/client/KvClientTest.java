@@ -24,6 +24,8 @@ class KvClientTest {
 
     private static final String HANG_UP = "hang up";
     private static final String STAY_SILENT = "stay silent";
+    /** The rest of the line is sent when the next request arrives on the same connection. */
+    private static final String LATE = "late ";
 
     /** Answers the requests with the lines of its script. The last line is repeated. */
     private static final class ScriptedServer {
@@ -53,14 +55,17 @@ class KvClientTest {
         private void serve(Socket connection) {
             try (connection) {
                 LineReader lines = new LineReader(connection.getInputStream(), 1_000);
+                String late = "";
                 for (String line = lines.readLine(); line != null; line = lines.readLine()) {
                     received.add(line);
                     String answer = script.get(Math.min(received.size(), script.size()) - 1);
                     if (answer.equals(HANG_UP)) {
                         return;
                     }
-                    if (!answer.equals(STAY_SILENT)) {
-                        connection.getOutputStream().write((answer + "\n").getBytes(StandardCharsets.UTF_8));
+                    if (answer.startsWith(LATE)) {
+                        late = answer.substring(LATE.length()) + "\n";
+                    } else if (!answer.equals(STAY_SILENT)) {
+                        connection.getOutputStream().write((late + answer + "\n").getBytes(StandardCharsets.UTF_8));
                     }
                 }
             } catch (Exception disconnected) {
@@ -207,9 +212,23 @@ class KvClientTest {
 
     @Test
     void anUnknownRedirectTargetDoesNotHideAnUnknownOutcome() throws Exception {
-        node(1, HANG_UP, "REDIRECT 9");
-        String reply = execute("PUT a 1");
-        assertTrue(reply.startsWith("ERR UNKNOWN_OUTCOME "), reply);
+        for (String first : List.of(HANG_UP, "ERR UNKNOWN_OUTCOME leadership lost")) {
+            node(1, first, "REDIRECT 9");
+            try (KvClient client = new KvClient(nodes, Duration.ofSeconds(20))) {
+                String reply = client.execute("PUT a 1");
+                assertTrue(reply.startsWith("ERR UNKNOWN_OUTCOME "), reply);
+                assertEquals("REDIRECT 9", client.execute("PUT a 2"), "the next command was certainly not executed");
+            }
+        }
+    }
+
+    @Test
+    void aLateReplyIsNotTakenForTheReplyToAnotherCommand() throws Exception {
+        node(1, LATE + "VALUE \"a\"", "VALUE \"a\"", "VALUE \"b\"");
+        try (KvClient client = new KvClient(nodes, Duration.ofSeconds(3))) {
+            assertEquals("VALUE \"a\"", client.execute("GET a"));
+            assertEquals("VALUE \"b\"", client.execute("GET b"));
+        }
     }
 
     // --- other replies
