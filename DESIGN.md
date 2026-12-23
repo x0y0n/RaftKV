@@ -79,13 +79,13 @@ A wins because a failing test can be replayed exactly from its seed. That matter
 | Package | Responsibility |
 |---|---|
 | `protocol` | Parse and format the client text protocol |
-| `raft` | `RaftNode`, log, messages, `Storage` interface. Knows nothing about keys, sockets or files. |
-| `storage` | `WalStorage`: the log file on disk |
+| `raft` | `RaftNode`, log in memory, messages. Knows nothing about keys, sockets or files. |
+| `storage` | `LogFile`: the log on disk and its recovery |
 | `kv` | State machine: cache, TTL, client sessions |
 | `server` | Config, `Node` (wires everything together), `Replica`, event loop, sockets, log output |
 | `client` | Client library with redirect and retry, CLI |
 
-Raft treats a command as opaque bytes. It can be read and tested without knowing anything about the store.
+Raft treats a command as text it does not look into. It can be read and tested without knowing anything about the store.
 
 ### The one rule for threads
 
@@ -122,14 +122,28 @@ What makes this safe:
   term 4 and vote again in term 5. Every reply is therefore tagged with the batch it is based on and held back
   until that batch is synced.
 - **A late "batch n is on disk" never counts for replacement entries.** A follower may replace conflicting entries
-  while the writer is still syncing the old ones. Two rules cover this:
-  1. Replacing entries from index *i* on sets `durableIndex = min(durableIndex, i - 1)` at once.
-  2. The writer reports the index **and term** of the last entry in the batch. The report raises `durableIndex` only if
-     the log in memory still has that term at that index. Index and term identify an entry, so a replaced
-     entry never matches. Ignoring a report is safe: the batch with the replacement reports later.
+  while the writer is still syncing the old ones. Three rules cover this:
+  1. The log in memory stores for each entry **the number of the batch that writes it**. Batch numbers only grow and
+     are never reused. An entry that is written again gets the number of the new batch, even if it is the same entry.
+  2. Replacing entries from index *i* on sets `durableIndex = min(durableIndex, i - 1)` at once.
+  3. The report contains only the batch number *n*. It moves `durableIndex` forward over the following entries as long
+     as their batch number is at most *n*.
 
-  Example: entries 8 to 10 of term 2 are being synced. A new leader replaces 9 and 10 with entries of term 3. Then
-  "10, term 2 is on disk" arrives. Entry 10 now has term 3, so the report is ignored.
+  **Why comparing index and term is not enough:** the same entry can come back (compare Figure 8 of the paper).
+
+  | Step | What happens on this node | Entry 5 in memory |
+  |---|---|---|
+  | 1 | The leader of term 2 sends entry 5. Batch 1 is being synced. | term 2, batch 1 |
+  | 2 | The leader of term 3 replaces it. | term 3, batch 2 |
+  | 3 | The leader of term 4 still has the entry of term 2 and replaces it again. | term 2, batch 3 |
+  | 4 | The late report "batch 1 is on disk" arrives. | term 2, batch 3 |
+
+  Index and term match in step 4, so a term check would accept the report. That would be wrong: batch 2 is written
+  next, and after a crash at that moment the disk contains the entry of term 3, although this node had confirmed the one of
+  term 2. With batch numbers, 3 > 1 and the report is ignored.
+
+  In our implementation, steps 2 and 3 would share one batch, because only one batch is written at a time. The rule does not
+  rely on that, so it stays correct if the writer changes later.
 
 A slow fsync therefore makes writes slower, but the leader keeps sending heartbeats and followers keep
 processing them. Neither causes an election. One limit remains: an election itself needs an fsync for the vote. If the
@@ -210,7 +224,8 @@ when there is no leader.
 - Volatile: `commitIndex`, `lastApplied`
 - Leader only: `nextIndex[]`, `matchIndex[]`
 
-A log entry is `(index, term, leaderTimestamp, commandBytes)`.
+A log entry is `(index, term, leaderTimestamp, command)`. The command is stored as text in the client protocol, for
+example `PUT a 1`. So one parser is enough, and the log file is partly readable.
 
 ### Time
 
@@ -279,6 +294,8 @@ payload = records of one batch:
 - One batch is one frame with one fsync. The checksum covers the length and the payload.
 - An `ENTRY` with index *i* means "remove everything from *i* on, then append". Raft only deletes entries to
   replace them, so no separate delete record is needed.
+- The magic number starts with the byte `FF`, which never occurs in UTF-8 text. So no value of a client can look like the
+  start of a frame.
 - One file means one write order and one recovery path. Term, vote and entries cannot get out of step.
 
 **Recovery** reads frames from the start:
@@ -291,7 +308,8 @@ payload = records of one batch:
 
 **Before a recovered log counts as durable, the last frame is written again and synced.** If the process was killed between
 write and fsync, or the fsync failed, the frame may be readable from the operating system's cache without being on
-disk. Only the last frame can be affected, because each frame is synced before the next one is written.
+disk. Only the last frame can be affected, because each frame is synced before the next one is written. Overwriting it is
+safe because the bytes are identical.
 
 Known limit: damage to the *last* frame after it was synced looks the same as a torn write and is truncated.
 
@@ -394,6 +412,7 @@ new election and no client reply before the fsync is done.
 | Kill between write and fsync | Recovery writes the last frame again and syncs before it reports entries as durable | 2 |
 | New term is durable before it is revealed | Hold the fsync, send a higher term: no vote reply, rejection or `STATUS` leaves until it completes. Crash instead: no reply was ever sent | 3 |
 | Late report never counts for replacements | Hold the fsync, replace entries, then complete it: `durableIndex` and commit do not move. Also with a shorter replacement | 4 |
+| Late report never counts for the same entry written again | Entry (5, term 2) in batch 1, replaced by (5, term 3), then written again as (5, term 2). The report of batch 1 does not move `durableIndex` and releases no reply for the new write. The report of the last batch does | 4 |
 
 **LRU cache.** Written test-first: capacity 1, updating an existing key, deleting head, tail and the only entry,
 eviction order after GET, and a long random run compared with a simple reference model.
